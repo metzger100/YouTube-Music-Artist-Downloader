@@ -1,4 +1,4 @@
-# One artist per line. See README section 5 for all formats.
+# One artist per line. See README.md for input formats.
 Radiohead
 Boards of Canada
 Aphex Twin, https://music.youtube.com/channel/UCxxxxxxxxxxxx

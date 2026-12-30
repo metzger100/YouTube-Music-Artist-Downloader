@@ -72,7 +72,12 @@ def build_command(
 
     cmd: list[str] = ["yt-dlp"]
     cmd += BASE_YT_DLP_OPTIONS
-    cmd += ["--download-archive", str(config.download_archive)]
+    if job.release_type == "track":
+        # The sync service records completion only after tagging and publishing.
+        cmd += ["--no-playlist", "--audio-quality", "0"]
+        output_template = str(Path(workspace) / "track.%(ext)s")
+    else:
+        cmd += ["--download-archive", str(config.download_archive)]
     cmd += ["--concurrent-fragments", str(config.concurrent_fragments)]
 
     if config.extract_audio:
@@ -148,6 +153,7 @@ class Downloader:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=1800 if job.release_type == "track" else None,
             )
             stdout, stderr, rc = proc.stdout, proc.stderr, proc.returncode
         except FileNotFoundError as exc:

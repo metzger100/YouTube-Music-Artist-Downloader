@@ -1,0 +1,44 @@
+services:
+  ytmusic-artist-downloader:
+    image: ${YTMAD_IMAGE:-ytmad:local}
+    build:
+      context: .
+      target: runtime
+    user: "1001:100"
+    init: true
+    command: ["serve"]
+    restart: unless-stopped
+    stop_grace_period: 2m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:mode=1777
+    environment:
+      TZ: Europe/Berlin
+      DATA_ROOT: /data
+      MUSIC_DIR: /music
+      JELLYFIN_URL: ${JELLYFIN_URL:-http://jellyfin:8096}
+      JELLYFIN_LIBRARY: ${JELLYFIN_LIBRARY:-Musik}
+      JELLYFIN_MUSIC_PATH: ${JELLYFIN_MUSIC_PATH:-/data/audio/Musik}
+      JELLYFIN_API_KEY_FILE: /run/secrets/jellyfin_key
+      LISTENBRAINZ_USER: "${LISTENBRAINZ_USER:-}"
+      PLAYLISTS: ${PLAYLISTS-daily-jams,weekly-exploration,weekly-jams,on-repeat}
+      SYNC_TIMES: "${SYNC_TIMES:-06:30,08:30,10:30}"
+    secrets:
+      - jellyfin_key
+    volumes:
+      - type: bind
+        source: ${AUDIO_ROOT:-/srv/audio}/YouTube-Music-Artist-Downloader
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUDIO_ROOT:-/srv/audio}/Musik
+        target: /music
+        bind:
+          create_host_path: false
+
+secrets:
+  jellyfin_key:
+    file: ${JELLYFIN_SECRET_FILE:-./secrets/jellyfin_key}

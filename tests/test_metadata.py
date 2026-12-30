@@ -1,34 +1,29 @@
-from pathlib import Path
-import sys
-import types
+from unittest.mock import Mock
 
 from ytmusic_artist_downloader.metadata import MetadataProcessor
 
 
-def test_metadata_processor_overwrites_existing_albumartist(tmp_path, monkeypatch):
-    audio_file = tmp_path / "Artist" / "Album" / "01 - Track.m4a"
-    audio_file.parent.mkdir(parents=True)
-    audio_file.write_text("audio", encoding="utf-8")
+def test_manual_cli_uses_release_credits_only_for_matching_staged_files(tmp_path, monkeypatch):
+    (tmp_path / "01 - Song.m4a").touch()
+    (tmp_path / "02 - Other.m4a").touch()
+    song = {"©nam": ["Song"], "trkn": [(1, 0)]}
+    other = {"©nam": ["Other"], "aART": ["Original"]}
+    save = Mock()
 
-    saved = {}
-
-    class FakeEasyMP4(dict):
-        def __init__(self, path):
-            super().__init__({"albumartist": ["Long Contributor List"]})
-            self.path = path
-
+    class Audio(dict):
         def save(self):
-            saved["path"] = self.path
-            saved["albumartist"] = self["albumartist"]
+            save(dict(self))
 
-    fake_module = types.ModuleType("mutagen.easymp4")
-    fake_module.EasyMP4 = FakeEasyMP4
-    fake_pkg = types.ModuleType("mutagen")
-
-    monkeypatch.setitem(sys.modules, "mutagen", fake_pkg)
-    monkeypatch.setitem(sys.modules, "mutagen.easymp4", fake_module)
-
-    MetadataProcessor(enabled=True).process_release_folder(tmp_path, "Mint Royale")
-
-    assert saved["path"] == str(audio_file)
-    assert saved["albumartist"] == "Mint Royale"
+    monkeypatch.setattr("mutagen.mp4.MP4", lambda path: Audio(song if path.name.startswith("01") else other))
+    provider = Mock()
+    provider.client.get_album.return_value = {
+        "title": "Release", "artists": [{"name": "Album artist"}],
+        "tracks": [{"title": "SONG", "videoId": "abcdefghijk", "artists": [{"name": "Singer"}]}],
+    }
+    monkeypatch.setattr("ytmusic_artist_downloader.metadata.YTMusicDiscoveryProvider", lambda: provider)
+    MetadataProcessor().process_release_folder(tmp_path, "https://music.youtube.com/browse/MPRE1")
+    provider.client.get_album.assert_called_once_with("MPRE1")
+    save.assert_called_once_with({
+        "©nam": ["SONG"], "trkn": [(1, 0)], "©ART": ["Singer"],
+        "aART": ["Album artist"], "©alb": ["Release"],
+    })

@@ -1,0 +1,311 @@
+"""One serial worker for ListenBrainz recommendations and watched artists."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sqlite3
+import time
+from collections import Counter
+from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from threading import Event
+
+from .discovery import YTMusicDiscoveryProvider
+from .imports import Importer, album_tracks, match_song, resolve_song
+from .inputs import parse_artists_file
+from .library import PLAYLISTS, Jellyfin, ListenBrainz, Track
+from .livealbumtagger import LIVE, MusicBrainz
+from .planner import JobState
+from .utils import make_job_id, utc_now_iso, write_json_atomic
+
+log = logging.getLogger("ytmad.sync")
+
+
+@contextmanager
+def locked_state(path: Path):
+    import fcntl
+
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / "sync.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another sync is running") from None
+        with closing(sqlite3.connect(path / "sync.sqlite3")) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS watched (
+                  artist TEXT, release TEXT, PRIMARY KEY (artist, release)
+                );
+                CREATE TABLE IF NOT EXISTS imports (
+                  path TEXT PRIMARY KEY, track TEXT NOT NULL, notified INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS polls (
+                  source TEXT PRIMARY KEY, checked REAL NOT NULL
+                );
+            """)
+            yield db
+
+
+class Sync:
+    def __init__(self, data: Path, jellyfin: Jellyfin, library: Path, db, plan: bool):
+        self.data = data
+        self.jellyfin = jellyfin
+        self.db = db
+        self.plan = plan
+        self.catalog = YTMusicDiscoveryProvider()
+        self.mb = MusicBrainz()
+        self.importer = Importer(data, library)
+        self.rows = []
+        self.errors = 0
+        self.index = jellyfin.index
+        for path, raw in db.execute("SELECT path, track FROM imports"):
+            if (library / path).is_file():
+                self.index.add(Track(**json.loads(raw)))
+
+    def record(self, source, status, artist="", title="", detail=""):
+        self.rows.append(dict(source=source, status=status, artist=artist, title=title, detail=detail))
+        if status == "error":
+            self.errors += 1
+            log.error("%s | %s | %s | %s", source, artist, title, detail)
+
+    def notify(self):
+        if self.plan:
+            return
+        paths = [row[0] for row in self.db.execute("SELECT path FROM imports WHERE notified=0")]
+        for start in range(0, len(paths), 100):
+            batch = paths[start:start + 100]
+            self.jellyfin.notify(batch)
+            with self.db:
+                self.db.executemany("UPDATE imports SET notified=1 WHERE path=?", [(p,) for p in batch])
+
+    def accept(self, source, track, info):
+        if track in self.index:
+            self.record(source, "present", track.artist, track.title)
+            return
+        if self.plan:
+            status = "planned"
+        else:
+            path = self.importer.run(track, info)
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO imports(path, track) VALUES (?, ?)",
+                                (path, json.dumps(asdict(track))))
+            status = "imported"
+        self.index.add(track)
+        self.record(source, status, track.artist, track.title, track.album)
+
+    def recommendation(self, source: str, track: Track):
+        if not all(track.key):
+            self.record(source, "review", track.artist, track.title, "missing metadata")
+        elif track in self.index:
+            self.record(source, "present", track.artist, track.title)
+        else:
+            results = self.catalog.client.search(f"{track.artist} {track.title}", filter="songs")
+            match = match_song(track, results)
+            if match is None:
+                self.record(source, "review", track.artist, track.title, "no unique song match")
+                return
+            album = self.catalog.client.get_album(match.album_id)
+            song = resolve_song(match, album)
+            if song is None:
+                self.record(source, "review", match.artists[0], match.title, "no unique album track")
+                return
+            if LIVE.search(song.title) or LIVE.search(song.album):
+                self.record(source, "live", song.artist, song.title)
+                return
+            self.jellyfin.load(song.artists)
+            if song in self.index:
+                self.record(source, "present", song.artist, song.title)
+                return
+            info = self.mb.recording(song, hint=track.recording)
+            if info.allowed:
+                self.accept(source, replace(song, recording=info.recording_id), info)
+            else:
+                status = "live" if info.kind == "Live" else "review"
+                self.record(source, status, song.artist, song.title, f"MusicBrainz: {info.kind}")
+
+    def playlists(self, client: ListenBrainz, kinds: list[str]):
+        try:
+            latest = client.latest(set(kinds) - {"on-repeat"})
+        except Exception as exc:
+            self.record("listenbrainz", "error", detail=str(exc))
+            latest = {}
+        for kind in kinds:
+            if kind != "on-repeat" and kind not in latest:
+                self.record(kind, "unavailable")
+                continue
+            try:
+                tracks = client.tracks(kind, latest.get(kind, ""))
+                self.jellyfin.load(t.artist for t in tracks if t.artist)
+            except Exception as exc:
+                self.record(kind, "error", detail=str(exc))
+                continue
+            for track in tracks:
+                try:
+                    self.recommendation(kind, track)
+                except Exception as exc:
+                    self.record(kind, "error", track.artist, track.title, str(exc))
+
+    def release(self, release) -> bool:
+        browse_id = release.browse_id
+        if browse_id.startswith("OLAK5uy_"):
+            browse_id = self.catalog.client.get_album_browse_id(browse_id)
+        album = self.catalog.client.get_album(browse_id)
+        songs = album_tracks(album)
+        owner = songs[0].album_artist
+        info = self.mb.album(owner, album["title"], [song.title for song in songs])
+        if info.kind == "Live" or LIVE.search(album["title"]):
+            self.record("artists", "live", owner, album["title"])
+            return True
+        if not info.allowed:
+            self.record("artists", "review", owner, album["title"], f"MusicBrainz: {info.kind}")
+            return False
+        self.jellyfin.load(name for song in songs for name in song.artists)
+        for song in songs:
+            if LIVE.search(song.title):
+                self.record("artists", "live", song.artist, song.title)
+            else:
+                self.accept("artists", song, info)
+        return True
+
+    def remember(self, artist_id, release_ids):
+        if not self.plan:
+            with self.db:
+                self.db.executemany("INSERT OR IGNORE INTO watched VALUES (?, ?)",
+                                    [(artist_id, rid) for rid in release_ids])
+
+    def watch(self, request, completed: set[str], backfill: bool):
+        identity = self.catalog.resolve_artist(request)
+        if not identity.browse_id or identity.confidence < 0.95:
+            self.record("artists", "review", request.query, detail="ambiguous artist")
+            return
+        releases = self.catalog.get_releases(identity, complete=True)
+        if not releases:
+            raise ValueError("Empty artist catalogue")
+        channel = identity.browse_id
+        seen = {r[0] for r in self.db.execute("SELECT release FROM watched WHERE artist=?", (channel,))}
+        if not seen and not backfill:
+            self.remember(channel, [r.browse_id for r in releases])
+            self.record("artists", "baseline", identity.resolved_name, detail=str(len(releases)))
+            return
+        for release in releases:
+            if release.browse_id in seen:
+                continue
+            try:
+                if make_job_id(release.artist_name, release.url) in completed or self.release(release):
+                    self.remember(channel, [release.browse_id])
+            except Exception as exc:
+                self.record("artists", "error", identity.resolved_name, release.title, str(exc))
+
+    def artists(self, backfill: bool):
+        path = self.data / "input" / "artists.txt"
+        if not path.is_file():
+            return
+        artists, manual = parse_artists_file(path)
+        if manual:
+            self.record("artists", "review", detail="Use the original CLI for direct releases")
+        completed = JobState(self.data / "state").completed_job_ids()
+        for request in artists:
+            try:
+                self.watch(request, completed, backfill)
+            except Exception as exc:
+                self.record("artists", "error", request.query, detail=str(exc))
+
+    def run(self, user: str, kinds: list[str], backfill: bool, scheduled: bool):
+        started = utc_now_iso()
+        if kinds:
+            self.playlists(ListenBrainz(user), kinds)
+        try:
+            self.notify()
+        except Exception as exc:
+            self.record("jellyfin", "error", detail=str(exc))
+        try:
+            last = self.db.execute("SELECT checked FROM polls WHERE source='artists'").fetchone()
+            if not scheduled or not last or datetime.fromtimestamp(last[0]).date() != datetime.now().date():
+                previous_errors = self.errors
+                self.artists(backfill)
+                if not self.plan and self.errors == previous_errors:
+                    with self.db:
+                        self.db.execute("INSERT OR REPLACE INTO polls VALUES ('artists', ?)", (time.time(),))
+        except Exception as exc:
+            self.record("artists", "error", detail=str(exc))
+        try:
+            self.notify()
+        except Exception as exc:
+            self.record("jellyfin", "error", detail=str(exc))
+        counts = Counter(row["status"] for row in self.rows)
+        summary = dict(started=started, finished=utc_now_iso(), plan=self.plan,
+                       counts=dict(counts), results=self.rows)
+        filename = "sync-plan.json" if self.plan else "sync-report.json"
+        write_json_atomic(self.data / "state" / filename, summary)
+        log.info("%s: %s", filename, dict(counts))
+        return int(bool(self.errors))
+
+
+def once(args):
+    data = Path(os.getenv("DATA_ROOT", "/data"))
+    library = Path(os.getenv("MUSIC_DIR", "/music"))
+    kinds = [s.strip() for s in os.getenv("PLAYLISTS", ",".join(PLAYLISTS)).split(",") if s.strip()]
+    user = os.getenv("LISTENBRAINZ_USER", "").strip()
+    if set(kinds) - set(PLAYLISTS) or (kinds and not user):
+        raise ValueError("Check PLAYLISTS and LISTENBRAINZ_USER")
+    key_path = os.getenv("JELLYFIN_API_KEY_FILE")
+    token = (Path(key_path).read_text() if key_path else os.getenv("JELLYFIN_API_KEY", "")).strip()
+    if not token:
+        raise ValueError("Missing Jellyfin API key")
+    if "\n" in token or "\r" in token or '"' in token:
+        raise ValueError("Invalid Jellyfin API key format")
+    if args.mode != "plan" and (not library.is_dir() or not os.access(library, os.W_OK)):
+        raise ValueError(f"Check write access to {library}")
+    with locked_state(data / "state") as db:
+        jellyfin = Jellyfin(os.environ["JELLYFIN_URL"], token, os.getenv("JELLYFIN_LIBRARY", "Musik"),
+                            os.getenv("JELLYFIN_MUSIC_PATH", "/data/audio/Musik"))
+        service = Sync(data, jellyfin, library, db, args.mode == "plan")
+        return service.run(user, kinds, args.backfill, args.mode == "serve")
+
+
+def next_run(times, now):
+    # Local wall clock, including daylight saving changes via the container TZ.
+    for day in (now.date(), now.date() + timedelta(days=1)):
+        for when in sorted(times):
+            candidate = datetime.combine(day, when)
+            if candidate > now:
+                return candidate
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Synchronise ListenBrainz and watched artists with Jellyfin")
+    parser.add_argument("mode", choices=["plan", "sync", "serve"], nargs="?", default="plan")
+    parser.add_argument("--backfill", action="store_true", help="Include the initial catalogue of new artists")
+    args = parser.parse_args(argv)
+    os.umask(0o002)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    stop = Event()
+    if args.mode == "serve":
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        times = [datetime.strptime(s.strip(), "%H:%M").time()
+                 for s in os.getenv("SYNC_TIMES", "06:30,08:30,10:30").split(",")]
+    except ValueError:
+        parser.error("Use a comma-separated list of HH:MM for SYNC_TIMES")
+    while not stop.is_set():
+        try:
+            result = once(args)
+        except Exception as exc:
+            log.error("Sync failed: %s", exc)
+            result = 1
+        if args.mode != "serve":
+            return result
+        wake = next_run(times, datetime.now())
+        log.info("Next sync at %s", wake)
+        stop.wait(max(0, wake.timestamp() - time.time()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

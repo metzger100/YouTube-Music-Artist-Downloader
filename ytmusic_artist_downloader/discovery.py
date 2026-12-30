@@ -129,7 +129,7 @@ class YTMusicDiscoveryProvider:
         )
 
     # ── get_releases ──────────────────────────────────────────────────────--
-    def get_releases(self, artist: ArtistIdentity) -> list[Release]:
+    def get_releases(self, artist: ArtistIdentity, *, complete: bool = False) -> list[Release]:
         try:
             details = self.client.get_artist(artist.browse_id)
         except Exception as exc:  # noqa: BLE001
@@ -138,35 +138,46 @@ class YTMusicDiscoveryProvider:
             ) from exc
 
         releases: list[Release] = []
-        releases.extend(self._extract_section(artist, details, "albums", "album"))
-        releases.extend(self._extract_section(artist, details, "singles", "single"))
+        releases.extend(self._extract_section(artist, details, "albums", "album", complete))
+        releases.extend(self._extract_section(artist, details, "singles", "single", complete))
         return _dedupe_releases(releases)
 
     def _extract_section(
-        self, artist: ArtistIdentity, details: dict, key: str, release_type: str
+        self, artist: ArtistIdentity, details: dict, key: str, release_type: str, complete: bool
     ) -> list[Release]:
         section = details.get(key) or {}
         items = section.get("results") or []
         # If the artist page only previews items, expand via the section browse.
         browse_id = section.get("browseId")
         params = section.get("params")
-        if browse_id:
+        if browse_id and (params or not complete):
             try:
-                expanded = self.client.get_artist_albums(browse_id, params)
+                if complete:
+                    expanded = self.client.get_artist_albums(browse_id, params, limit=None)
+                    if items and not expanded:
+                        raise DiscoveryError(f"Empty {key} expansion")
+                else:
+                    expanded = self.client.get_artist_albums(browse_id, params)
                 if expanded:
                     items = expanded
-            except Exception:  # noqa: BLE001 - fall back to preview list
-                pass
+            except Exception as exc:
+                if complete:
+                    raise DiscoveryError(f"Incomplete {key} for {artist.resolved_name}") from exc
+                # Interactive runs may still use the preview.
 
         out: list[Release] = []
         for item in items:
             rid = item.get("browseId") or item.get("audioPlaylistId") or ""
+            if not rid:
+                if complete:
+                    raise DiscoveryError(f"Missing release ID for {artist.resolved_name}")
+                continue
             title = item.get("title") or "Unknown"
             out.append(
                 Release(
                     artist_name=artist.resolved_name,
                     title=title,
-                    release_type=release_type,  # type: ignore[arg-type]
+                    release_type="ep" if item.get("type") == "EP" else release_type,  # type: ignore[arg-type]
                     browse_id=rid,
                     url=release_url_for(rid),
                     source="ytmusicapi",

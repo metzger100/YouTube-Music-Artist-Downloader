@@ -1,0 +1,8 @@
+**
+!README.md
+!pyproject.toml
+!ytmusic_artist_downloader/
+!ytmusic_artist_downloader/*.py
+!tests/
+!tests/*.py
+**/__pycache__/

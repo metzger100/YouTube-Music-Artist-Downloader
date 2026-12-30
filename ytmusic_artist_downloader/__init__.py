@@ -5,4 +5,4 @@ ytmusicapi and downloads them with yt-dlp. No Selenium, no ChromeDriver, no
 live cookie refresh.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

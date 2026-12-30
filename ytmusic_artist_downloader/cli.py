@@ -77,7 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-low-confidence", action="store_true",
                    help="Allow low-confidence artist matches.")
     p.add_argument("--no-metadata-patch", action="store_true",
-                   help="Disable post-download album-artist tagging.")
+                   help="Keep the original yt-dlp tags without the YouTube Music album lookup.")
     p.add_argument("--verbose", action="store_true", help="Print detailed logs.")
     return p
 
@@ -201,8 +201,8 @@ def _process_job(
 
     # Postprocessing (Phase 6).
     try:
-        final_dir = storage.finalize_job(job, result)
-        metadata.process_release_folder(final_dir, job.artist_name)
+        metadata.process_release_folder(workspace / "downloads", job.release_url)
+        storage.finalize_job(job, result)
         storage.cleanup_job(job)
     except Exception as exc:  # noqa: BLE001
         category = (

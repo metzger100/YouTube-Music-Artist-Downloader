@@ -1,40 +1,59 @@
-"""Metadata owner (Section 5.7).
-
-Optional, best-effort post-download metadata patching. It only inspects and
-normalises tags on already-downloaded audio files; it never downloads,
-discovers, or moves files. ``mutagen`` is imported lazily and any failure is
-non-fatal (the rest of the run continues).
-"""
+"""Apply YouTube Music album metadata to the manual CLI's staged M4A files."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
-AUDIO_SUFFIXES = (".m4a", ".mp4", ".aac")
+from .discovery import YTMusicDiscoveryProvider
+from .reporting import LOGGER_NAME
+
+log = logging.getLogger(LOGGER_NAME)
 
 
 class MetadataProcessor:
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
 
-    def process_release_folder(self, folder: Path, artist_name: str) -> None:
-        """Ensure album-artist is set so music libraries group releases right."""
+    def process_release_folder(self, folder: Path, release_url: str) -> None:
+        """Keep extractor tags when a manual release cannot be resolved uniquely."""
         if not self.enabled:
             return
         try:
-            from mutagen.easymp4 import EasyMP4  # type: ignore
-        except ImportError:
-            return  # mutagen optional; skip silently
+            from mutagen.mp4 import MP4
 
-        for path in Path(folder).rglob("*"):
-            if not path.is_file() or path.suffix.lower() not in AUDIO_SUFFIXES:
-                continue
+            from .imports import album_track, apply_catalog_tags
+            from .library import song_name
+        except ImportError:
+            return
+
+        url = urlsplit(release_url)
+        release_id = parse_qs(url.query).get("list", [url.path.rstrip("/").split("/")[-1]])[0]
+        if not release_id.startswith(("MPRE", "OLAK5uy_")):
+            return
+        try:
+            client = YTMusicDiscoveryProvider().client
+            if release_id.startswith("OLAK5uy_"):
+                release_id = client.get_album_browse_id(release_id)
+            album = client.get_album(release_id)
+        except Exception as exc:
+            log.warning("Could not read YouTube Music album for %s: %s", release_url, exc)
+            return
+
+        for path in folder.rglob("*.m4a"):
             try:
-                audio = EasyMP4(str(path))
-                # Keep library grouping consistent with the filesystem layout:
-                # the planned artist owns the release, even when YouTube/yt-dlp
-                # reports a long per-track contributor list as albumartist.
-                audio["albumartist"] = artist_name
-                audio.save()
-            except Exception:  # noqa: BLE001 - tagging is best-effort
-                continue
+                audio = MP4(path)
+                title = song_name(audio.get("©nam", [""])[0])
+                number = audio.get("trkn", [(0, 0)])[0][0]
+                matches = [
+                    (index, row) for index, row in enumerate(album["tracks"], 1)
+                    if title and song_name(row.get("title") or "") == title
+                    and (not number or (row.get("trackNumber") or index) == number)
+                ]
+                if len(matches) == 1:
+                    index, row = matches[0]
+                    apply_catalog_tags(audio, album_track(album, row, index))
+                    audio.save()
+            except Exception as exc:
+                log.warning("Could not apply YouTube Music tags to %s: %s", path, exc)

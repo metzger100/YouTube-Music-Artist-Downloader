@@ -64,6 +64,9 @@ def normalize_url(url: str) -> str:
     # (e.g. ?list=OLAK5uy_...). Dropping it would collapse distinct playlists to
     # the same identity, so preserve it; all other query params are discarded.
     query = urllib.parse.parse_qs(parsed.query)
+    if path == "/watch" and query.get("v"):
+        # Video IDs are case-sensitive. Each song needs its own workspace.
+        return f"{host}{path}?v={query['v'][0]}"
     if path == "/playlist" and query.get("list"):
         return f"{host}{path}?list={query['list'][0]}".lower()
 

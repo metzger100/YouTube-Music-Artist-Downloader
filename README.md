@@ -1,274 +1,227 @@
 # YouTube Music Artist Downloader
 
-Discover an artist's albums and singles with [`ytmusicapi`](https://github.com/sigma67/ytmusicapi)
-and download them with [`yt-dlp`](https://github.com/yt-dlp/yt-dlp). The tool is
-**resumable**, **conservative**, and **safe with existing files**.
+Keep a Jellyfin music library up to date from ListenBrainz recommendations and
+a list of artists you follow. You can also run the original command-line
+downloader for individual releases or whole discographies.
 
-There is **no Selenium, no ChromeDriver, and no live cookie refresh**. Browser
-state is replaced with explicit input files, stable caches, resumable jobs, and
-deliberately slow, stable download behavior.
+| Goal | Entry point |
+| --- | --- |
+| Preview missing songs and new releases | `ytmad-sync plan` |
+| Import once or run on a schedule | `ytmad-sync sync` or `ytmad-sync serve` |
+| Review existing M4A albums | `livealbumtagger -p DIRECTORY` |
+| Download a specific release or artist catalogue | `ytmusic-artist-downloader` |
 
-## 1. Overview
+For a German installation guide, see [Musik für Jellyfin automatisch ergänzen](NAS.md).
+Use the downloader for music you have permission to download.
 
-The downloader runs as a pipeline with one owner per stage:
+## How sync chooses music
 
-```
-artists.txt ─▶ Input ─▶ Discovery (ytmusicapi) ─▶ Planning ─▶ Download (yt-dlp)
-                                                                   │
-                            Reporting ◀─ Postprocessing (move/metadata) ◀┘
-```
+**YouTube Music determines the title, track artists, album artists and album.**
+Both import paths use the same album track list. The service keeps the spelling
+and order of the credits, including guest artists, and takes the track number
+from the release. The first album artist determines the destination folder.
 
-Each release becomes a deterministic **job**. Jobs are recorded in `state/` so an
-interrupted run can be resumed: completed jobs are skipped and failed jobs are
-retried.
+- **ListenBrainz** supplies recommendations to search for. The service reads the
+  latest Daily Jams, Weekly Exploration and Weekly Jams. On Repeat uses the top
+  30 recordings from the monthly statistics. Only the matching song is selected.
+- **Artist monitoring** records the current release IDs on the first successful
+  sync for each artist. Subsequent runs check newly listed albums, EPs and
+  singles, including reissues. Use `--backfill` on the first sync for a new
+  artist to include their existing catalogue.
+- **MusicBrainz** identifies live releases and supplies genres and verified IDs.
+  Sync accepts albums, compilations, EPs and singles. It skips live releases and
+  holds uncertain matches for review.
+- **Jellyfin** supplies the existing tracks for the artists being checked.
+  Matching uses recording IDs when available, otherwise normalized artist and
+  title with a five-second tolerance when both durations are known. Local import
+  records cover the gap until Jellyfin indexes a file.
 
-## 2. Installation
+The worker uses yt-dlp and FFmpeg to prepare M4A files, applies the album tags,
+then publishes each file without overwriting an existing path. It reports new
+paths to Jellyfin. If you use [Explo](https://github.com/LumePart/Explo), keep
+`--download-mode skip` and let Explo rebuild the playlists after indexing.
+
+## Docker Compose quick start
+
+The image includes Python, yt-dlp, FFmpeg and Deno. The worker runs as
+`1001:100` and needs no inbound port. Docker Compose v2 and a filesystem
+supporting hard links in the destination directory are required.
+
+### 1. Configure the host
+
+From a fresh checkout, copy the example and edit the local file.
 
 ```bash
-pip install ytmusicapi yt-dlp
-pip install mutagen          # optional, enables album-artist tagging
-# or, from this project:
-pip install -e .
+cp .env.example .env
 ```
 
-## 3. Requirements
+| Setting | What to set |
+| --- | --- |
+| `AUDIO_ROOT` | Absolute host directory containing `Musik/` and `YouTube-Music-Artist-Downloader/` |
+| `JELLYFIN_URL` | Server URL reachable from the worker, including any base path |
+| `JELLYFIN_LIBRARY` | Exact name of the Jellyfin music library |
+| `JELLYFIN_MUSIC_PATH` | Library location as seen by Jellyfin, for example `/data/audio/Musik` |
+| `JELLYFIN_SECRET_FILE` | Local file containing the Jellyfin API key, default `./secrets/jellyfin_key` |
+| `LISTENBRAINZ_USER` | Public ListenBrainz username for recommendations |
+| `PLAYLISTS` | Comma-separated list of sources. Set `PLAYLISTS=` for artist monitoring alone |
+| `SYNC_TIMES` | Local times in Europe/Berlin, default `06:30,08:30,10:30` |
 
-- Python **3.10+**
-- `yt-dlp` on your `PATH`
-- `ffmpeg` on your `PATH` (required for audio extraction)
-- `ytmusicapi` (discovery)
-- `mutagen` (optional metadata patching)
-
-## 4. Basic usage
-
-```bash
-python -m ytmusic_artist_downloader --artists artists.txt
-```
-
-This uses the safe defaults: no cookies, one download worker, two concurrent
-fragments, discovery caching on, download archive on, merge-safe storage.
-
-## 5. Input file formats
-
-`artists.txt` accepts three line shapes. Blank lines and `#` comments are ignored.
+The two host directories must already exist and be writable by the worker.
+In this example, replace `/srv/audio` with your configured `AUDIO_ROOT`.
+The worker sees the downloader directory as `/data` and the music library as
+`/music`. The library mount and the Jellyfin location must point to the same files.
 
 ```text
-# 1. Plain artist name
-Radiohead
-
-# 2. Artist with a channel link or browse ID
-Björk, https://music.youtube.com/channel/UCxxxxxxxxxxxx
-Aphex Twin, UCxxxxxxxxxxxx
-
-# 3. A direct album/release URL or release ID
-Boards of Canada, https://music.youtube.com/browse/MPREb_xxxxxxxx
-Some Artist, MPREb_xxxxxxxx
+/srv/audio/
+├── Musik/
+└── YouTube-Music-Artist-Downloader/
+    ├── input/artists.txt
+    ├── state/
+    └── work/
 ```
 
-You can also pass a dedicated direct-release file:
+Create the default secret file from Bash on the Docker host. The worker reads
+it through a Compose secret. Keep the key out of command history and Git.
 
 ```bash
-python -m ytmusic_artist_downloader --direct-releases releases.txt
+mkdir -p secrets
+read -rs -p 'Jellyfin API key ' jellyfin_secret
+printf '%s' "$jellyfin_secret" | sudo install -m 0400 -o 1001 -g 100 /dev/stdin secrets/jellyfin_key
+unset jellyfin_secret
 ```
 
-## 6. No-cookie default mode
+### 2. Choose artists and preview
 
-By default **no cookies are used** for discovery or downloads (`--auth none`).
-Most public catalog content downloads fine this way. Start here.
+Add one artist per line to `/data/input/artists.txt` using the host directory
+above. Pin a channel ID to distinguish artists with the same name. An empty
+or absent artist file enables playlist-only operation.
 
-## 7. Optional cookie mode
-
-If (and only if) downloads fail because authentication is genuinely required,
-supply a **static** Netscape cookie file:
+```text
+# An artist name or a name followed by a YouTube Music channel ID
+Björk
+AC/DC, UCVm4YdI3hobkwsHTTOMVJKg
+```
 
 ```bash
-python -m ytmusic_artist_downloader \
-  --artists artists.txt \
-  --auth cookies \
-  --cookies logincookies.txt
+docker compose build
+docker compose run --rm --pull never ytmusic-artist-downloader plan
 ```
 
-Rules: the cookie file must exist at startup, is treated as **read-only**, and is
-**never overwritten**. No browser is launched and no refresh thread exists.
-Jobs that fail due to bad/expired cookies are categorized `cookie_expired`.
+Inspect `state/sync-plan.json` in the downloader directory. A plan contacts the
+catalogues, reads Jellyfin and initializes local state. It writes the report
+without importing audio, saving an artist baseline or notifying Jellyfin.
 
-> **Live cookie refresh is not supported by design.** If cookies expire, export
-> a fresh file and re-run; the run resumes from where it stopped.
+| Result | Meaning |
+| --- | --- |
+| `baseline` | Number of releases to remember for a newly watched artist |
+| `present` | Already covered by the library, import history or current plan |
+| `planned` / `imported` | Selected in preview or successfully published |
+| `live` / `review` | Excluded live version or unresolved identification |
+| `unavailable` | The requested playlist was absent from the returned list |
+| `error` | A request or import failed. Check the detail and retry |
 
-## 8. Long-running download strategy
-
-Large discographies should run slowly and steadily. Keep concurrency low:
+### 3. Start the worker
 
 ```bash
-python -m ytmusic_artist_downloader \
-  --artists artists.txt \
-  --workers 1 \
-  --concurrent-fragments 2
+docker compose up -d --no-build --pull never
+docker compose logs -f --tail=50
 ```
 
-If YouTube/yt-dlp requires a temporary client, PO-token provider, or challenge
-solver workaround, pass extra yt-dlp options without editing the package:
+The worker runs immediately, then at `SYNC_TIMES`. It checks artists on the
+first successful artist pass each day. Adjust the schedule to allow indexing
+before your playlist manager runs. For a single pass, run
+`docker compose run --rm ytmusic-artist-downloader sync`.
+
+For an initial catalogue import, run `plan --backfill`, then `sync --backfill`
+before starting the scheduled worker. Existing baselines are retained. The
+flag applies to every new artist in the file.
+
+The latest run writes `state/sync-report.json`. Back up `input/` and `state/`
+together. The SQLite database `state/sync.sqlite3` holds baselines, imports
+and pending Jellyfin notifications. A lock prevents overlapping syncs.
+Failed imports retain their workspace under `work/sync/`.
+
+## Inspect existing albums
+
+The integrated [LiveAlbumTagger](https://github.com/metzger100/LiveAlbumTagger)
+can review an existing folder independently of the scheduled imports.
 
 ```bash
-python -m ytmusic_artist_downloader \
-  --artists artists.txt \
-  --yt-dlp-args "--remote-components ejs:github" \
-  --yt-dlp-args "--js-runtimes deno" \
-  --yt-dlp-args "--extractor-args youtube:player_client=mweb"
+docker compose run --rm --entrypoint livealbumtagger ytmusic-artist-downloader -p '/music/AC⧸DC'
 ```
 
-Alternatively, repeat `--yt-dlp-arg` for one argv token at a time. For tokens that start with `-`, use the equals form, e.g. `--yt-dlp-arg=--extractor-args --yt-dlp-arg youtube:player_client=mweb`.
+The default scan prints its findings. Append `--apply` to fill missing genres
+and flag live releases in `MusicBrainz Album Type`. The four catalogue tags
+are preserved.
 
-yt-dlp is invoked with exponential backoff (`--retry-sleep`), explicit pacing
-(`--sleep-requests`, `--sleep-interval`, `--max-sleep-interval`), `--continue`,
-and a download archive. It is **not** run with `--ignore-errors`: if yt-dlp
-reports an `ERROR:` (e.g. a track is unavailable) the job is recorded as failed
-rather than silently treated as a complete album.
+## Manual downloads
 
-## 9. Resume behavior
+Use the standalone CLI for direct releases and catalogue downloads. Its
+release jobs use local files and their own resume state. Jellyfin, ListenBrainz
+and the automatic live filter belong to the sync service.
 
-Release-level resume is driven by **the tool's own state**, not by yt-dlp's
-download archive (which tracks individual tracks and is not a reliable
-whole-release signal). State lives in:
-
-- `state/jobs.json` — the deterministic plan and per-job status
-- `state/completed-releases.jsonl` — a durable marker written only after a
-  release passes postprocessing
-
-On re-run:
-
-- jobs marked `done`, or present in the completed-releases marker, are skipped
-- previously failed jobs are retried
-- partially downloaded files are continued (via yt-dlp `--continue`), never
-  assumed complete
-
-Just re-run the **same command** to resume. Add `--refresh-discovery` to ignore
-the discovery cache and re-query `ytmusicapi`.
-
-The discovery cache is **scoped to the artist input**: if `artists.txt` changes,
-the cache is invalidated automatically so a previous run's releases are never
-reused for a different input.
-
-### A note on `--fail-fast`
-
-`--fail-fast` means *stop scheduling further jobs after the first failure*. Jobs
-that are already running finish naturally; their yt-dlp subprocesses are not
-killed mid-download. Not-yet-started jobs are not scheduled. With `--workers 1`
-this effectively stops after the failing job.
-
-## 10. Troubleshooting
-
-| Symptom | Likely category | What to do |
-|---|---|---|
-| "Sign in to confirm…" | `cookie_expired` | export a fresh cookie file, re-run with `--auth cookies` |
-| HTTP 429 / too many requests | `rate_limited` | wait, lower `--workers`/`--concurrent-fragments`, re-run |
-| "po_token required" | `po_token_required` | use a current yt-dlp PO-token/provider setup via `--yt-dlp-args`, keep concurrency low, re-run |
-| name resolution / timeouts | `network_error` | check connectivity, re-run |
-| ffmpeg/metadata errors | `metadata_error` | confirm `ffmpeg` is installed |
-| leftover `.part`/`.webm` | `partial_download` | re-run; the job continues |
-
-Failed jobs are recorded in `state/failed-jobs.jsonl` with the stderr log path.
-
-## 11. Rate-limit guidance
-
-Stability beats speed. Recommended maximums: **2 workers** and **4 concurrent
-fragments**. Exceeding these prints:
-
-```
-Warning: High concurrency can trigger rate limits or account/session blocking.
-```
-
-Discovery is sequential and cached; downloads are mildly parallel at most.
-
-## 12. Folder layout
-
-```
-music/                     # final library (never deleted by default)
-  Artist Name/
-    Album Name/
-      01 - Track.m4a
-work/                      # per-job scratch space (cleaned on success)
-  job-<job_id>/
-    downloads/
-    logs/
-cache/                     # discovery cache (artists.json, releases.json)
-state/                     # jobs.json, failed-jobs.jsonl, summary.json, logs/
-  completed-releases.jsonl # durable per-release completion markers (resume)
-  downloaded-archive.txt   # yt-dlp track-level archive
-```
-
-Conflict policy controls what happens when a release already exists in `music/`:
-`merge-safe` (default, never overwrites), `rename-new`, `rename-existing`,
-`skip-existing`, `replace-existing`. Note `skip-existing` skips at the folder
-level it first encounters (e.g. an existing artist folder), so prefer the
-default `merge-safe` if you want per-file behavior.
-
-Downloads are grouped by the artist that produced the job/discovery result,
-not by yt-dlp's per-track `album_artist`/`artist` metadata. This keeps releases
-under stable folders such as `music/Mint Royale/Album/` even when YouTube Music
-reports long contributor lists for individual tracks.
-
-Post-download album-artist tagging is on by default; disable it with
-`--no-metadata-patch`. Tagging also requires the optional `mutagen` package and
-is skipped silently if it is not installed. When enabled, the album-artist tag is
-normalised to the planned artist for the same reason as the folder layout.
-
-## 13. Legal and account-risk warning
-
-Downloading from YouTube Music may violate its Terms of Service and, in some
-jurisdictions, copyright law. Using account cookies carries a risk of session or
-account restriction. You are responsible for ensuring you have the right to
-download any content. This tool does not bypass DRM or access restrictions and
-makes no guarantee that YouTube's behavior will not change.
-
-## 14. Examples
+Install from the repository with Python 3.10+ and FFmpeg on your path. The
+`sync` extra includes the Python dependencies for all three commands. The
+scheduled worker requires Linux file locking.
 
 ```bash
-# Default safe run
-python -m ytmusic_artist_downloader --artists artists.txt
-
-# With static cookies
-python -m ytmusic_artist_downloader \
-  --artists artists.txt --auth cookies --cookies logincookies.txt
-
-# Plan only, no downloads
-python -m ytmusic_artist_downloader --artists artists.txt --dry-run
-
-# Explicit conservative long run
-python -m ytmusic_artist_downloader \
-  --artists artists.txt --workers 1 --concurrent-fragments 2
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[sync]'
+ytmusic-artist-downloader --artists artists.txt --dry-run
 ```
 
-## Development
+### Input formats
+
+The manual CLI accepts blank lines, `#` comments and the following entries.
+Replace placeholder IDs with the IDs of your releases.
+
+```text
+Artist name
+Artist name, https://music.youtube.com/channel/UCxxxxxxxxxxxx
+Artist name, UCxxxxxxxxxxxx
+Artist name, https://music.youtube.com/browse/MPREb_xxxxxxxx
+Artist name, MPREb_xxxxxxxx
+```
 
 ```bash
-pip install pytest
-pytest          # parsing, matching, planning, cookies, command building,
-                # storage conflicts, error classification
+ytmusic-artist-downloader --artists artists.txt
+ytmusic-artist-downloader --direct-releases releases.txt
+ytmusic-artist-downloader --help
 ```
 
-## Module map
+- **Resume** by repeating the command. `state/jobs.json` and
+  `state/completed-releases.jsonl` track release completion. The yt-dlp archive
+  tracks individual songs. Check `state/failed-jobs.jsonl` for failures.
+- **Discovery** uses an input-specific cache. Use `--refresh-discovery` to
+  check for new releases. `--fail-fast` stops scheduling jobs after a failure.
+- **Storage** defaults to `music/` with the `merge-safe` conflict policy.
+  The planned artist controls the manual output folder. For uniquely matched
+  tracks the CLI applies YouTube Music album tags before moving staged files.
+  Use `--no-metadata-patch` to keep extractor tags.
+- **Authentication** defaults to `--auth none`. For an authorized session,
+  use `--auth cookies --cookies /path/to/cookies.txt` with a Netscape cookie file.
+  Keep session files private.
+- **Pacing** defaults to one worker and two concurrent fragments. For rate
+  limits, pause and reduce concurrency. Additional yt-dlp arguments can be
+  passed through `--yt-dlp-args` or repeated `--yt-dlp-arg` options.
 
-| Module | Owns |
-|---|---|
-| `config.py` | CLI config, defaults, environment validation |
-| `inputs.py` | parsing input files into request objects |
-| `discovery.py` | `ytmusicapi` artist/release discovery + cache |
-| `planner.py` | deterministic jobs, dedup, skip logic, job state |
-| `cookies.py` | static cookie args (never mutates files) |
-| `downloader.py` | yt-dlp command building, subprocess, error classes |
-| `storage.py` | workspaces, safe moves, conflict policy |
-| `metadata.py` | optional album-artist normalization |
-| `reporting.py` | logs, summary JSON, console output |
-| `errors.py` | error/failure category vocabulary |
-| `utils.py` | normalization, IDs, atomic JSON I/O |
+## Development and releases
 
+```bash
+python -m pip install -e '.[dev]'
+python -m pytest
+make ci
+```
 
-## 15. YouTube Music / ytmusicapi compatibility notes
+The tests use local fixtures and mocks. FFmpeg enables the silent M4A
+round-trip tests. `make ci` requires Docker and Compose. It runs the container
+tests, builds the runtime image, validates Compose and checks the entry points.
+See [AGENTS.md](AGENTS.md) for module boundaries and regression checks.
 
-Some YouTube Music artist pages expose description hashtag chips as
-`searchEndpoint` objects instead of `urlEndpoint` objects. Older `ytmusicapi`
-versions may raise while parsing those pages even though album and single data is
-still available. This package applies a small compatibility shim before creating
-the `YTMusic` discovery client so those description-only links are ignored rather
-than aborting discovery.
+[GitHub Actions](.github/workflows/container.yml) runs the checks for pull
+requests, pushes to `main` and manual runs. Pushing a version tag matching
+`v*` also publishes the tested image to
+`ghcr.io/metzger100/youtube-music-artist-downloader:<tag>`.
+Set `YTMAD_IMAGE` to an available version, run `docker compose pull` and
+recreate the worker to use it.

@@ -5,7 +5,10 @@ IMAGE ?= ytmad:local
 ci: test build
 	docker compose config --quiet
 	docker run --rm --read-only $(IMAGE) --help
-	docker run --rm --entrypoint livealbumtagger $(IMAGE) --help
+	for command in "library plan" "library sync" "library serve" \
+		"albums scan" "albums tag" "albums fix-covers" "download artists" "download releases"; do \
+		docker run --rm --read-only $(IMAGE) "$${command% *}" "$${command#* }" --help || exit 1; \
+	done
 	docker run --rm --entrypoint yt-dlp $(IMAGE) --version
 	docker run --rm --entrypoint ffmpeg $(IMAGE) -version
 	docker run --rm --entrypoint deno $(IMAGE) --version

@@ -14,6 +14,7 @@ from .cookies import build_cookie_provider
 from .downloader import Downloader
 from .library import Track, song_name
 from .livealbumtagger import AlbumInfo, LIVE
+from .metadata import RECORDING_ID_TAG, RELEASE_GROUP_ID_TAG
 from .models import DownloadJob
 from .storage import StorageManager
 from .utils import make_job_id, normalize_name, sanitize_filename
@@ -128,9 +129,9 @@ def tag(path: Path, track: Track, info: AlbumInfo):
     if info.genres:
         audio["©gen"] = list(info.genres)
     if track.recording:
-        audio["----:com.apple.iTunes:MusicBrainz Track Id"] = [track.recording.encode()]
+        audio[RECORDING_ID_TAG] = [track.recording.encode()]
     if info.group_id:
-        audio["----:com.apple.iTunes:MusicBrainz Release Group Id"] = [info.group_id.encode()]
+        audio[RELEASE_GROUP_ID_TAG] = [info.group_id.encode()]
     audio[SOURCE_ID] = [track.video.encode()]
     audio.save()
 
@@ -149,8 +150,9 @@ def publish(source: Path, destination: Path):
 
 
 class Importer:
-    def __init__(self, data: Path, library: Path):
+    def __init__(self, data: Path, library: Path, *, fix_covers: bool = False):
         self.library = library
+        self.fix_covers = fix_covers
         self.storage = StorageManager(data / "work" / "sync", library)
         config = AppConfig(
             input_file=data / "input" / "artists.txt", output_dir=library,
@@ -185,6 +187,10 @@ class Importer:
             if self.storage.find_partial_files(path.parent) or not path.is_file():
                 raise ValueError("Incomplete download")
             tag(path, track, info)
+            if self.fix_covers:
+                from .covers import fix_file
+
+                fix_file(path)
             publish(path, target)
         self.storage.cleanup_job(job)
         return relative.as_posix()

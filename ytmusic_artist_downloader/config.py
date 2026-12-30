@@ -11,6 +11,7 @@ import shlex
 import shutil
 import sys
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -22,6 +23,10 @@ CookieMode = Literal["none", "file"]
 MAX_RECOMMENDED_WORKERS = 2
 MAX_RECOMMENDED_FRAGMENTS = 4
 MIN_PYTHON = (3, 10)
+DEFAULT_COVER_MAX_PX = 1000
+DEFAULT_COVER_QUALITY = 90
+ALBUM_FIELDS = ("genre", "musicbrainz", "bpm", "live")
+DEFAULT_ALBUM_FIELDS = frozenset({"genre", "live"})
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,7 @@ class AppConfig:
     refresh_discovery: bool = False
     verbose: bool = False
     yt_dlp_args: tuple[str, ...] = ()
+    fix_covers: bool = False
 
     @property
     def logs_dir(self) -> Path:
@@ -96,7 +102,13 @@ def build_config(args) -> AppConfig:
         verbose=bool(args.verbose),
         metadata_patch=not bool(getattr(args, "no_metadata_patch", False)),
         yt_dlp_args=tuple(yt_dlp_args),
+        fix_covers=bool(getattr(args, "fix_covers", False)),
     )
+
+
+def validate_cover_support() -> None:
+    if any(find_spec(name) is None for name in ("mutagen", "PIL")):
+        raise ConfigError("Install cover support with python -m pip install '.[metadata]'.")
 
 
 def _ensure_writable_dir(path: Path, label: str) -> None:
@@ -129,6 +141,8 @@ def validate_config(config: AppConfig) -> list[str]:
     # Required external command: yt-dlp. Skipped for dry-run, which only
     # exercises input/discovery/planning and downloads nothing.
     if not config.dry_run:
+        if config.fix_covers:
+            validate_cover_support()
         if shutil.which("yt-dlp") is None:
             raise ConfigError("Required command 'yt-dlp' was not found on PATH.")
 

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
 
+from .config import validate_cover_support
 from .discovery import YTMusicDiscoveryProvider
 from .imports import Importer, album_tracks, match_song, resolve_song
 from .inputs import parse_artists_file
@@ -53,14 +54,15 @@ def locked_state(path: Path):
 
 
 class Sync:
-    def __init__(self, data: Path, jellyfin: Jellyfin, library: Path, db, plan: bool):
+    def __init__(self, data: Path, jellyfin: Jellyfin, library: Path, db, plan: bool, *,
+                 fix_covers: bool = False):
         self.data = data
         self.jellyfin = jellyfin
         self.db = db
         self.plan = plan
         self.catalog = YTMusicDiscoveryProvider()
         self.mb = MusicBrainz()
-        self.importer = Importer(data, library)
+        self.importer = Importer(data, library, fix_covers=fix_covers)
         self.rows = []
         self.errors = 0
         self.index = jellyfin.index
@@ -262,10 +264,15 @@ def once(args):
         raise ValueError("Invalid Jellyfin API key format")
     if args.mode != "plan" and (not library.is_dir() or not os.access(library, os.W_OK)):
         raise ValueError(f"Check write access to {library}")
+    fix_covers = args.mode != "plan" and (
+        getattr(args, "fix_covers", False) or os.getenv("FIX_COVERS", "").strip().lower() in {"1", "true"}
+    )
+    if fix_covers:
+        validate_cover_support()
     with locked_state(data / "state") as db:
         jellyfin = Jellyfin(os.environ["JELLYFIN_URL"], token, os.getenv("JELLYFIN_LIBRARY", "Musik"),
                             os.getenv("JELLYFIN_MUSIC_PATH", "/data/audio/Musik"))
-        service = Sync(data, jellyfin, library, db, args.mode == "plan")
+        service = Sync(data, jellyfin, library, db, args.mode == "plan", fix_covers=fix_covers)
         return service.run(user, kinds, args.backfill, args.mode == "serve")
 
 
@@ -279,10 +286,15 @@ def next_run(times, now):
 
 
 def main(argv=None):
+    from .commands import SYNC_COMMANDS, add_sync_options
+
     parser = argparse.ArgumentParser(description="Synchronise ListenBrainz and watched artists with Jellyfin")
-    parser.add_argument("mode", choices=["plan", "sync", "serve"], nargs="?", default="plan")
-    parser.add_argument("--backfill", action="store_true", help="Include the initial catalogue of new artists")
-    args = parser.parse_args(argv)
+    parser.add_argument("mode", choices=tuple(SYNC_COMMANDS), nargs="?", default="plan")
+    add_sync_options(parser)
+    return run_command(parser.parse_args(argv), parser)
+
+
+def run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     os.umask(0o002)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stop = Event()

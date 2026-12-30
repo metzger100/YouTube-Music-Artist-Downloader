@@ -6,6 +6,9 @@ This file is the shared engineering guide for Codex and Claude Code. Keep
 
 ## Where to make changes
 
+- `ytmad` dispatches from `ytmusic_artist_downloader/commands.py`. Use
+  `ytmad AREA ACTION [PATH]` for new commands. Reuse argument definitions
+  and handlers for the legacy entry points.
 - `ytmusic_artist_downloader/sync.py` coordinates `plan`, `sync` and `serve`,
   the file lock, SQLite state and Jellyfin notifications.
 - `library.py` reads ListenBrainz and Jellyfin and indexes tracks.
@@ -13,7 +16,10 @@ This file is the shared engineering guide for Codex and Claude Code. Keep
   parser compatibility fixes in `ytmusicapi_compat.py`.
 - `imports.py` resolves the YouTube Music album row, tags staged tracks and
   publishes them. `metadata.py` reuses this mapping for manual downloads.
-  `livealbumtagger.py` owns MusicBrainz lookups and standalone scans.
+  `livealbumtagger.py` owns MusicBrainz lookups. `enrichment.py` plans and
+  applies additive tags to existing files. `tempo.py` handles local BPM estimation.
+- `covers.py` owns embedded artwork correction for existing files and staged
+  downloads. Keep cover repair opt-in and preserve audio and catalogue tags.
 - `cli.py` is the manual entry point. Keep parsing, planning, downloads and
   filesystem operations in `inputs.py`, `planner.py`, `downloader.py` and
   `storage.py`. Check shared callers before changing these modules.
@@ -38,7 +44,7 @@ This file is the shared engineering guide for Codex and Claude Code. Keep
   retry after an interrupted operation.
 - Keep credentials, cookies, personal paths, library reports and audio out
   of source control, build contexts and logs. Put sample settings in
-  `.env.example`. Use a local `.env` and a mounted secret for real deployments.
+  `.env.example`. Store the Jellyfin key in the Git-ignored deployment `.env`.
 
 ## Verification
 

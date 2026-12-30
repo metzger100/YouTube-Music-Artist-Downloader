@@ -14,11 +14,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-metadata = ["mutagen>=1.46", "requests>=2.31"]
-sync = ["requests>=2.31", "mutagen>=1.46", "ytmusicapi>=1.12", "yt-dlp[default]>=2025.11.12"]
-dev = ["pytest>=7.0", "mutagen>=1.46", "requests>=2.31"]
+bpm = ["librosa>=0.11"]
+metadata = ["mutagen>=1.46", "requests>=2.31", "Pillow>=9.1"]
+sync = ["requests>=2.31", "mutagen>=1.46", "Pillow>=9.1", "ytmusicapi>=1.12", "yt-dlp[default]>=2025.11.12"]
+dev = ["pytest>=7.0", "mutagen>=1.46", "requests>=2.31", "Pillow>=9.1"]
 
 [project.scripts]
+ytmad = "ytmusic_artist_downloader.commands:main"
 ytmad-sync = "ytmusic_artist_downloader.sync:main"
 livealbumtagger = "ytmusic_artist_downloader.livealbumtagger:main"
 ytmusic-artist-downloader = "ytmusic_artist_downloader.cli:main"

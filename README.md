@@ -6,10 +6,19 @@ downloader for individual releases or whole discographies.
 
 | Goal | Entry point |
 | --- | --- |
-| Preview missing songs and new releases | `ytmad-sync plan` |
-| Import once or run on a schedule | `ytmad-sync sync` or `ytmad-sync serve` |
-| Review existing M4A albums | `livealbumtagger -p DIRECTORY` |
-| Download a specific release or artist catalogue | `ytmusic-artist-downloader` |
+| Preview missing songs and new releases | `ytmad library plan` |
+| Run one Jellyfin import | `ytmad library sync` |
+| Run Jellyfin imports on a schedule | `ytmad library serve` |
+| Preview additions to existing M4A tags | `ytmad albums scan DIRECTORY` |
+| Add selected fields to existing M4A tags | `ytmad albums tag DIRECTORY` |
+| Square embedded album covers | `ytmad albums fix-covers DIRECTORY` |
+| Download releases by artist | `ytmad download artists ARTISTS_FILE` |
+| Download a list of releases | `ytmad download releases RELEASES_FILE` |
+
+Commands follow `ytmad AREA ACTION [PATH]`. Use `ytmad --help` for areas,
+`ytmad AREA --help` for actions and `ytmad AREA ACTION --help` for options.
+Existing scripts can still use `ytmad-sync`, `livealbumtagger` and
+`ytmusic-artist-downloader`.
 
 For a German installation guide, see [Musik für Jellyfin automatisch ergänzen](NAS.md).
 Use the downloader for music you have permission to download.
@@ -61,10 +70,11 @@ cp .env.example .env
 | `JELLYFIN_URL` | Server URL reachable from the worker, including any base path |
 | `JELLYFIN_LIBRARY` | Exact name of the Jellyfin music library |
 | `JELLYFIN_MUSIC_PATH` | Library location as seen by Jellyfin, for example `/data/audio/Musik` |
-| `JELLYFIN_SECRET_FILE` | Local file containing the Jellyfin API key, default `./secrets/jellyfin_key` |
+| `JELLYFIN_API_KEY` | Jellyfin API key in the local `.env` |
 | `LISTENBRAINZ_USER` | Public ListenBrainz username for recommendations |
 | `PLAYLISTS` | Comma-separated list of sources. Set `PLAYLISTS=` for artist monitoring alone |
 | `SYNC_TIMES` | Local times in Europe/Berlin, default `06:30,08:30,10:30` |
+| `FIX_COVERS` | Set to `1` to square embedded covers on new Jellyfin imports |
 
 The two host directories must already exist and be writable by the worker.
 In this example, replace `/srv/audio` with your configured `AUDIO_ROOT`.
@@ -80,15 +90,7 @@ The worker sees the downloader directory as `/data` and the music library as
     └── work/
 ```
 
-Create the default secret file from Bash on the Docker host. The worker reads
-it through a Compose secret. Keep the key out of command history and Git.
-
-```bash
-mkdir -p secrets
-read -rs -p 'Jellyfin API key ' jellyfin_secret
-printf '%s' "$jellyfin_secret" | sudo install -m 0400 -o 1001 -g 100 /dev/stdin secrets/jellyfin_key
-unset jellyfin_secret
-```
+Enter the key as `JELLYFIN_API_KEY` in the local, Git-ignored `.env`.
 
 ### 2. Choose artists and preview
 
@@ -104,7 +106,7 @@ AC/DC, UCVm4YdI3hobkwsHTTOMVJKg
 
 ```bash
 docker compose build
-docker compose run --rm --pull never ytmusic-artist-downloader plan
+docker compose run --rm --pull never ytmusic-artist-downloader library plan
 ```
 
 Inspect `state/sync-plan.json` in the downloader directory. A plan contacts the
@@ -130,29 +132,61 @@ docker compose logs -f --tail=50
 The worker runs immediately, then at `SYNC_TIMES`. It checks artists on the
 first successful artist pass each day. Adjust the schedule to allow indexing
 before your playlist manager runs. For a single pass, run
-`docker compose run --rm ytmusic-artist-downloader sync`.
+`docker compose run --rm ytmusic-artist-downloader library sync`.
 
-For an initial catalogue import, run `plan --backfill`, then `sync --backfill`
-before starting the scheduled worker. Existing baselines are retained. The
-flag applies to every new artist in the file.
+For an initial catalogue import, pass `--backfill` to `library plan` and then
+to `library sync` before starting the scheduled worker. The flag applies to
+every new artist in the file.
 
 The latest run writes `state/sync-report.json`. Back up `input/` and `state/`
 together. The SQLite database `state/sync.sqlite3` holds baselines, imports
 and pending Jellyfin notifications. A lock prevents overlapping syncs.
 Failed imports retain their workspace under `work/sync/`.
 
-## Inspect existing albums
+## Enrich tags on existing albums
 
-The integrated [LiveAlbumTagger](https://github.com/metzger100/LiveAlbumTagger)
-can review an existing folder independently of the scheduled imports.
+The album commands run independently of scheduled imports. `scan` previews
+additions and reports uncertain matches. `tag` applies the additions.
 
 ```bash
-docker compose run --rm --entrypoint livealbumtagger ytmusic-artist-downloader -p '/music/AC⧸DC'
+ytmad albums scan '/path/to/artist' --fields genre,musicbrainz,bpm,live
+ytmad albums tag '/path/to/artist' --fields genre,musicbrainz,bpm,live
 ```
 
-The default scan prints its findings. Append `--apply` to fill missing genres
-and flag live releases in `MusicBrainz Album Type`. The four catalogue tags
-are preserved.
+| Field | What it adds |
+| --- | --- |
+| `genre` | Missing genre tags from MusicBrainz |
+| `musicbrainz` | Missing release group and recording IDs. A recording needs a unique title and duration match across the release group's editions |
+| `bpm` | An estimate from up to 90 seconds of local audio, stored in the MP4 tempo tag |
+| `live` | A `live` value in `MusicBrainz Album Type` for confirmed live releases |
+
+The default fields are `genre,live`. Existing genre, ID and tempo values are
+preserved. The additions leave title, track artists, album artists and album
+as stored in the file. BPM-only runs skip MusicBrainz.
+
+The Docker image includes FFmpeg and librosa for tempo estimation. For a
+local installation, add the `bpm` extra with
+`python -m pip install -e '.[metadata,bpm]'` and have FFmpeg on your path.
+In Compose, pass the same command after the service name and use its mounted
+music path, for example `/music/AC⧸DC`.
+
+## Square embedded covers
+
+`ytmad albums fix-covers DIRECTORY` recursively processes embedded covers in
+M4A, M4B and MP4 files. It crops rectangular covers from the centre and saves
+them as JPEGs at up to 1000 × 1000 pixels with quality 90. Square covers and
+the audio stream are preserved. Use `--max-px`, `--quality` and `--jobs` to
+adjust the conversion or the number of workers.
+
+```bash
+ytmad albums fix-covers /path/to/music --dry-run
+ytmad albums fix-covers /path/to/music
+```
+
+In Compose, pass `albums fix-covers /music --dry-run` to the downloader service.
+Use `--fix-covers` with `library sync`, `library serve` or either manual download
+action to apply the same crop before publishing new files. With Compose, set
+`FIX_COVERS=1` in `.env` to enable it for scheduled imports.
 
 ## Manual downloads
 
@@ -168,7 +202,7 @@ scheduled worker requires Linux file locking.
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[sync]'
-ytmusic-artist-downloader --artists artists.txt --dry-run
+ytmad download artists artists.txt --dry-run
 ```
 
 ### Input formats
@@ -185,9 +219,9 @@ Artist name, MPREb_xxxxxxxx
 ```
 
 ```bash
-ytmusic-artist-downloader --artists artists.txt
-ytmusic-artist-downloader --direct-releases releases.txt
-ytmusic-artist-downloader --help
+ytmad download artists artists.txt
+ytmad download releases releases.txt
+ytmad download artists --help
 ```
 
 - **Resume** by repeating the command. `state/jobs.json` and

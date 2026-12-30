@@ -5,6 +5,10 @@ Explo schreibt weiter die privaten Playlists in Jellyfin. Für Playlists überni
 einzelne fehlende Aufnahmen. Für überwachte Künstler prüft er neue Alben, Singles und EPs
 Titel für Titel. Verwende den Import für Musik, die du herunterladen darfst.
 
+Der Container verwendet `ytmad` als Einstiegspunkt. Die Befehle folgen dem Schema
+`ytmad BEREICH AKTION [PFAD]`. Mit
+`docker compose run --rm ytmusic-artist-downloader --help` siehst du die Bereiche.
+
 ## Auf dem NAS starten
 
 Der Dienst läuft separat vom Arr-Stack. Er erreicht Jellyfin über den veröffentlichten
@@ -23,22 +27,13 @@ Die Compose-Datei verwendet die Benutzerkennung `1001:100`.
 1. Den bisherigen Downloader vor der Umstellung beenden. Beide Host-Ordner müssen existieren.
    Prüfe den Lesezugriff auf die Künstlerliste sowie Schreibzugriff auf `state`, `work` und
    den Zielordner für UID 1001, GID 100. Sichere `input` und `state` zusammen.
-2. Im Verzeichnis der Compose-Datei den Jellyfin-Schlüssel hinterlegen. In einer Bash auf dem NAS
-   liest diese Eingabe den Schlüssel verdeckt ein. Die Datei ist für UID 1001 lesbar.
-
-   ```bash
-   mkdir -p secrets
-   read -rs -p 'Jellyfin-API-Schlüssel eingeben ' jellyfin_secret
-   printf '%s' "$jellyfin_secret" | sudo install -m 0400 -o 1001 -g 100 /dev/stdin secrets/jellyfin_key
-   unset jellyfin_secret
-   ```
-
-3. Aus dem Git-Projekt mit `docker compose build` das Image bauen. Falls dir
-   ein fertiges Linux/amd64-Archiv vorliegt, kannst du es stattdessen mit
+2. Setze `JELLYFIN_API_KEY` in der lokalen `.env` neben `compose.yaml`.
+3. Aus dem Git-Projekt mit `docker compose build` das Image bauen. Wenn dir
+   bereits ein Image mit der `ytmad library`-CLI vorliegt, kannst du es mit
    `docker load -i ytmad-linux-amd64.tar` laden. Danach den Plan ausführen.
 
    ```bash
-   docker compose run --rm --pull never ytmusic-artist-downloader plan
+   docker compose run --rm --pull never ytmusic-artist-downloader library plan
    ```
 
 4. Den Bericht `state/sync-plan.json` prüfen. `present` ist vorhanden, `planned` ist für den Import
@@ -54,7 +49,7 @@ Die Compose-Datei verwendet die Benutzerkennung `1001:100`.
    docker compose logs -f --tail=50
    ```
 
-   Ein einzelner Importlauf ist mit `docker compose run --rm ytmusic-artist-downloader sync`
+   Ein einzelner Importlauf ist mit `docker compose run --rm ytmusic-artist-downloader library sync`
    möglich. Eine Dateisperre schützt vor parallelen Läufen. Das Ergebnis steht in
    `state/sync-report.json`. Ein fehlgeschlagener Einzellauf liefert Exit-Code 1.
 
@@ -68,7 +63,7 @@ Die Compose-Datei verwendet die Benutzerkennung `1001:100`.
   `AC/DC, UCVm4YdI3hobkwsHTTOMVJKg`. Der erste erfolgreiche Lauf merkt sich die Release-IDs
   je Kanal. Danach löst jede neu im Katalog erschienene ID einen Abgleich aus, auch eine
   Wiederveröffentlichung. Für einen gewollten Katalogimport bei erstmaliger Aufnahme
-  verwende `plan --backfill` und anschließend `sync --backfill` vor dem Dauerbetrieb.
+  verwende `library plan --backfill` und anschließend `library sync --backfill` vor dem Dauerbetrieb.
   Die bisherige CLI verarbeitet weiterhin direkte Release-Links.
 - **Metadaten**. ListenBrainz liefert die Suchhinweise. Die Schreibweise von Titel,
   Artist, Albumartist und Album stammt für beide Importwege aus dem YouTube-Music-Album.
@@ -109,10 +104,11 @@ AUDIO_ROOT=/srv/audio
 JELLYFIN_URL=http://jellyfin.example.org:8096
 JELLYFIN_LIBRARY=Musik
 JELLYFIN_MUSIC_PATH=/data/audio/Musik
-JELLYFIN_SECRET_FILE=./secrets/jellyfin_key
+JELLYFIN_API_KEY=
 LISTENBRAINZ_USER=dein_benutzername
 PLAYLISTS=daily-jams,weekly-exploration,weekly-jams,on-repeat
 SYNC_TIMES=06:30,08:30,10:30
+FIX_COVERS=0
 ```
 
 Die Werte sind Beispiele. `JELLYFIN_LIBRARY` muss dem Namen der Musikbibliothek entsprechen.
@@ -123,18 +119,35 @@ Für reine Künstlerüberwachung setze `PLAYLISTS=`. Eine leere oder fehlende K�
 aktiviert den reinen Playlistbetrieb. Nach Änderungen an der Compose-Konfiguration den
 Dienst mit `docker compose up -d --no-build --pull never` aktualisieren.
 
-## Bestehende Alben prüfen
+## Tags in der bestehenden Bibliothek ergänzen
 
-Der integrierte [LiveAlbumTagger](https://github.com/metzger100/LiveAlbumTagger/tree/cf8da112574ad05fbac1468d8ef436e4f9489e8f)
-prüft vorhandene M4A-Dateien auf Wunsch separat. Für große Bibliotheken zuerst einen
-einzelnen Künstler auswählen. Ein Scan arbeitet die Alben nacheinander ab.
+Mit `albums scan` siehst du die geplanten Ergänzungen. `albums tag` schreibt sie.
+Für große Bibliotheken kannst du zunächst einen einzelnen Künstlerordner auswählen.
 
 ```bash
-docker compose run --rm --entrypoint livealbumtagger ytmusic-artist-downloader -p '/music/AC⧸DC'
+docker compose run --rm ytmusic-artist-downloader albums scan '/music/AC⧸DC' --fields genre,musicbrainz,bpm,live
+docker compose run --rm ytmusic-artist-downloader albums tag '/music/AC⧸DC' --fields genre,musicbrainz,bpm,live
 ```
 
-Mit dem zusätzlichen Argument `--apply` ergänzt er fehlende Genres und setzt bei Live-Alben
-`live` im Tag `MusicBrainz Album Type`. Der Albumname bleibt dabei erhalten. Bereits vorhandene Live-Alben können anschließend manuell geprüft werden.
+Ohne `--fields` prüft der Dienst Genre und Live-Kennzeichnung. `musicbrainz`
+ergänzt fehlende IDs für Release-Gruppen und eindeutig zugeordnete Aufnahmen.
+`bpm` schätzt das Tempo aus der lokalen Audiodatei. Mit `--fields bpm` läuft
+die Analyse ohne MusicBrainz-Abfragen. Bestehende Werte und die YouTube-Music-Tags
+für Titel, Künstler, Albumkünstler und Album bleiben erhalten.
+
+## Cover quadratisch zuschneiden
+
+Auf dem NAS kannst du die eingebetteten Cover zunächst prüfen und anschließend bearbeiten.
+
+```bash
+docker compose run --rm ytmusic-artist-downloader albums fix-covers /music --dry-run
+docker compose run --rm ytmusic-artist-downloader albums fix-covers /music
+```
+
+Der Befehl bearbeitet M4A-, M4B- und MP4-Dateien im gewählten Ordner und seinen
+Unterordnern. Rechteckige Cover werden mittig zugeschnitten und als JPEG
+gespeichert. Bereits quadratische Bilder bleiben erhalten. Mit `FIX_COVERS=1`
+in `.env` nutzt der Dienst den Zuschnitt auch automatisch bei neuen Importen.
 
 ## Image aktualisieren
 

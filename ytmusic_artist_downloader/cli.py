@@ -39,12 +39,36 @@ def build_parser() -> argparse.ArgumentParser:
             "yt-dlp. Resumable, conservative, and safe with existing files."
         ),
     )
-    p.add_argument("--artists", help="File containing artist names.")
-    p.add_argument("--direct-releases", help="File containing direct release URLs.")
-    p.add_argument("--output-dir", default="music", help="Final music folder. Default: music")
-    p.add_argument("--work-dir", default="work", help="Temporary working folder. Default: work")
-    p.add_argument("--cache-dir", default="cache", help="Discovery cache folder. Default: cache")
-    p.add_argument("--state-dir", default="state", help="Runtime state folder. Default: state")
+    add_download_options(p)
+    return p
+
+
+def add_download_options(parser: argparse.ArgumentParser, source: str | None = None) -> None:
+    inputs = parser.add_argument_group("release selection")
+    if source == "artists":
+        inputs.add_argument("artists", metavar="FILE", help="File containing artist names.")
+    else:
+        inputs.add_argument("--artists", help="File containing artist names.")
+    if source == "releases":
+        inputs.add_argument("direct_releases", metavar="FILE", help="File containing release URLs or IDs.")
+    else:
+        inputs.add_argument("--direct-releases", help="File containing direct release URLs.")
+    inputs.add_argument("--refresh-discovery", action="store_true",
+                        help="Ignore cached discovery data.")
+    inputs.add_argument("--allow-low-confidence", action="store_true",
+                        help="Allow low-confidence artist matches.")
+
+    storage = parser.add_argument_group("storage")
+    storage.add_argument("--output-dir", default="music", help="Final music folder. Default: music")
+    storage.add_argument("--work-dir", default="work", help="Temporary working folder. Default: work")
+    storage.add_argument("--cache-dir", default="cache", help="Discovery cache folder. Default: cache")
+    storage.add_argument("--state-dir", default="state", help="Runtime state folder. Default: state")
+    storage.add_argument("--conflict-policy", default="merge-safe",
+                         choices=["merge-safe", "rename-existing", "rename-new",
+                                  "replace-existing", "skip-existing"],
+                         help="Folder conflict policy. Default: merge-safe")
+
+    p = parser.add_argument_group("yt-dlp")
     p.add_argument("--auth", choices=["none", "cookies"], default="none",
                    help="yt-dlp authentication mode. Default: none")
     p.add_argument("--cookies", help="Static Netscape cookie file for yt-dlp.")
@@ -62,24 +86,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help=("Pass shell-style extra arguments directly to yt-dlp. "
                          "Can be repeated. Example: "
                          "--yt-dlp-args='--remote-components ejs:github'."))
-    p.add_argument("--conflict-policy", default="merge-safe",
-                   choices=sorted(
-                       ["merge-safe", "rename-new", "rename-existing",
-                        "skip-existing", "replace-existing"]
-                   ),
-                   help="Folder conflict policy. Default: merge-safe")
-    p.add_argument("--refresh-discovery", action="store_true",
-                   help="Ignore cached discovery data.")
-    p.add_argument("--dry-run", action="store_true",
-                   help="Resolve artists and create job plan, but do not download.")
-    p.add_argument("--fail-fast", action="store_true",
-                   help="Stop after first failed job.")
-    p.add_argument("--allow-low-confidence", action="store_true",
-                   help="Allow low-confidence artist matches.")
     p.add_argument("--no-metadata-patch", action="store_true",
                    help="Keep the original yt-dlp tags without the YouTube Music album lookup.")
-    p.add_argument("--verbose", action="store_true", help="Print detailed logs.")
-    return p
+
+    execution = parser.add_argument_group("execution")
+    execution.add_argument("--dry-run", action="store_true",
+                           help="Resolve artists and create job plan, but do not download.")
+    execution.add_argument("--fail-fast", action="store_true",
+                           help="Stop after first failed job.")
+    execution.add_argument("--verbose", action="store_true", help="Print detailed logs.")
+    execution.add_argument("--fix-covers", action="store_true",
+                           help="Square embedded covers on newly downloaded tracks.")
 
 
 # ── Phase 3: discovery ────────────────────────────────────────────────────--
@@ -201,7 +218,13 @@ def _process_job(
 
     # Postprocessing (Phase 6).
     try:
-        metadata.process_release_folder(workspace / "downloads", job.release_url)
+        downloads = workspace / "downloads"
+        metadata.process_release_folder(downloads, job.release_url)
+        if config.fix_covers:
+            from .covers import cover_files, fix_file
+
+            for path in cover_files(downloads):
+                fix_file(path)
         storage.finalize_job(job, result)
         storage.cleanup_job(job)
     except Exception as exc:  # noqa: BLE001
@@ -224,7 +247,10 @@ def _process_job(
 
 # ── Main ─────────────────────────────────────────────────────────────────--
 def main(argv: Optional[list[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    return run_command(build_parser().parse_args(argv))
+
+
+def run_command(args: argparse.Namespace) -> int:
     config = build_config(args)
 
     try:

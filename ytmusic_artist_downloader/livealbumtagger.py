@@ -7,10 +7,8 @@ The standalone scan and the downloader use the same release and track matching.
 from __future__ import annotations
 
 import argparse
-import logging
 import re
 import time
-from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -18,6 +16,7 @@ from uuid import UUID
 
 from requests import HTTPError
 
+from .config import DEFAULT_ALBUM_FIELDS
 from .library import Track, album_name, request_json
 from .utils import normalize_name, string_similarity
 
@@ -70,7 +69,7 @@ class AlbumInfo:
 
 def _classify(group, *sources):
     if is_live_album(group):
-        return AlbumInfo("Live")
+        return AlbumInfo("Live", top_genres(*sources), group.get("id", ""))
     kind = group.get("primary-type") or "unknown"
     if kind == "unknown" and "Compilation" in (group.get("secondary-types") or []):
         kind = "Compilation"
@@ -148,7 +147,7 @@ class MusicBrainz:
             if group:
                 candidates.setdefault(group["id"], result)
         if candidates and all(is_live_album(row["release-group"]) for row in candidates.values()):
-            return AlbumInfo("Live")
+            return AlbumInfo("Live", group_id=next(iter(candidates)) if len(candidates) == 1 else "")
         if len(candidates) > 5:
             return AlbumInfo()
         if len(candidates) > 1:
@@ -168,55 +167,52 @@ class MusicBrainz:
         group = self.get("release-group/" + group_id, inc="genres artists")
         return _classify(group, group, _credit(group).get("artist", {}))
 
+    def release_group_recordings(self, group_id: str) -> dict[str, set[tuple[str, int]]]:
+        """Gather recording IDs and lengths across all editions of a release group."""
+        tracks: dict[str, set[tuple[str, int]]] = {}
+        offset = 0
+        while True:
+            page = self.get("release", inc="recordings", limit=25, offset=offset,
+                            **{"release-group": str(UUID(group_id))})
+            releases = page["releases"]
+            for release in releases:
+                for medium in release["media"]:
+                    for track in medium.get("tracks", []):
+                        recording = track.get("recording") or {}
+                        title = normalize_name(track.get("title") or recording.get("title") or "")
+                        if recording.get("id") and title:
+                            length = track.get("length") or recording.get("length") or 0
+                            tracks.setdefault(title, set()).add((recording["id"], length))
+            offset += len(releases)
+            if offset >= page["release-count"]:
+                return tracks
+            if not releases:
+                raise ValueError("Incomplete MusicBrainz release group listing")
 
-def scan(directory: Path, apply: bool) -> int:
-    from mutagen.easymp4 import EasyMP4
 
-    albums = defaultdict(list)
-    failures = 0
-    for path in directory.rglob("*"):
-        if path.suffix.lower() != ".m4a" or path.is_symlink() or not path.is_file():
-            continue
-        try:
-            audio = EasyMP4(path)
-            artist = (audio.get("albumartist") or audio["artist"])[0]
-            albums[artist, audio["album"][0]].append((path, audio["title"][0]))
-        except Exception as exc:
-            logging.warning("%s: %s", path, exc)
-            failures += 1
-    brainz = MusicBrainz()
-    for (artist, album), files in albums.items():
-        try:
-            info = brainz.album(artist, album, [title for _, title in files])
-            print(f"{info.kind}\t{artist}\t{album}\t{', '.join(info.genres)}")
-            if not apply:
-                continue
-            for path, _ in files:
-                audio = EasyMP4(path)
-                changed = False
-                types = audio.get("musicbrainz_albumtype", [])
-                if info.kind == "Live" and "live" not in {value.casefold() for value in types}:
-                    audio["musicbrainz_albumtype"] = [*types, "live"]
-                    changed = True
-                if info.genres and not audio.get("genre"):
-                    audio["genre"] = list(info.genres)
-                    changed = True
-                if changed:
-                    audio.save()
-        except Exception as exc:
-            logging.warning("%s / %s: %s", artist, album, exc)
-            failures += 1
-    return int(bool(failures))
+def scan(directory: Path, apply: bool, fields: frozenset[str] = DEFAULT_ALBUM_FIELDS) -> int:
+    from .enrichment import scan_directory
+
+    return scan_directory(directory, apply, fields, MusicBrainz())
 
 
 def main(argv=None):
+    from .commands import add_live_album_options
+
     parser = argparse.ArgumentParser(description="Review existing M4A albums against MusicBrainz.")
-    parser.add_argument("-p", "--path", type=Path, required=True)
-    parser.add_argument("--apply", action="store_true", help="Mark live albums and add missing genres.")
-    args = parser.parse_args(argv)
+    add_live_album_options(parser)
+    return run_command(parser.parse_args(argv), parser)
+
+
+def run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not args.path.is_dir():
         parser.error("Choose an existing music directory")
-    return scan(args.path, args.apply)
+    fields = getattr(args, "fields", DEFAULT_ALBUM_FIELDS)
+    if "bpm" in fields:
+        from .enrichment import validate_tempo_support
+
+        validate_tempo_support(parser)
+    return scan(args.path, args.apply, fields)
 
 
 if __name__ == "__main__":

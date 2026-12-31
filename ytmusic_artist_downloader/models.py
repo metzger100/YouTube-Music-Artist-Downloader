@@ -155,6 +155,7 @@ class RunSummary:
     cookie_mode: str = "none"
     download_workers: int = 1
     failed_jobs: list[dict[str, Any]] = field(default_factory=list)
+    discovery_failures: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = _json_safe(asdict(self))

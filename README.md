@@ -263,14 +263,20 @@ ytmad download artists --help
   directory. Releases with missing files or older completion records without
   file paths are checked again. A run with failed jobs exits with code 1.
   Check `state/failed-jobs.jsonl` for details.
-- **Discovery** uses an input-specific cache. Use `--refresh-discovery` to
-  check for new releases. `--fail-fast` stops scheduling jobs after a failure.
+- **Discovery** reuses complete results for the same artist input. Use
+  `--refresh-discovery` to fetch the catalogue again and update the cache.
+  When discovery is incomplete, the command processes the releases it found
+  and exits with code 1. Repeat the command to retry discovery. Check
+  `cache/discovery-errors.jsonl` for details. `--fail-fast` stops scheduling
+  jobs after a download failure.
 - **Storage** defaults to `music/` with the `merge-safe` conflict policy.
   The planned artist controls the manual output folder. Conflict policies
   apply to individual release folders. `replace-existing` prepares the new
   release before moving the old copy aside. Staged audio stays in the work
-  directory until publication completes. Use `--no-metadata-patch` to keep
-  extractor tags for uniquely matched tracks.
+  directory until publication completes. Manual commands sharing an output
+  directory take turns publishing. If a command already uses the work, state,
+  or cache directory, a second command exits with an error. Use
+  `--no-metadata-patch` to keep extractor tags for uniquely matched tracks.
 - **Authentication** defaults to `--auth none`. For an authorized session,
   use `--auth cookies --cookies /path/to/cookies.txt` with a Netscape cookie file.
   Keep session files private.

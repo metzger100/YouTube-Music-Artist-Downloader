@@ -66,7 +66,13 @@ def test_cache_rejected_when_input_changes(tmp_path):
     assert len(cache.load_releases(fp_a)) == 1
     # Different input -> miss (no stale reuse)
     fp_b = utils.input_fingerprint("Björk")
-    assert cache.load_releases(fp_b) == []
+    assert cache.load_releases(fp_b) is None
+
+    # Older caches did not record whether every artist lookup succeeded.
+    legacy = utils.read_json(cache.releases_path)
+    legacy.pop("complete")
+    utils.write_json_atomic(cache.releases_path, legacy)
+    assert cache.load_releases(fp_a) is None
 
 
 # ── Fix #3: explicit sleep options present in the command ────────────────────

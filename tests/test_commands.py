@@ -1,11 +1,15 @@
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from ytmusic_artist_downloader import __version__, cli, commands, livealbumtagger, sync
+from ytmusic_artist_downloader.errors import DiscoveryError
+from ytmusic_artist_downloader.models import ArtistIdentity, Release
+from ytmusic_artist_downloader.storage import directory_lock
 
 
 def test_root_help_and_version(capsys):
@@ -91,6 +95,71 @@ def test_download_dry_run_uses_the_manual_planner(tmp_path, monkeypatch):
     assert commands.main(["download", "releases", str(releases), "--dry-run"]) == 0
     assert (tmp_path / "state" / "summary.json").is_file()
     download.assert_not_called()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_incomplete_artist_discovery_retries_after_failed_refresh(tmp_path, monkeypatch, dry_run):
+    monkeypatch.chdir(tmp_path)
+    artists = tmp_path / "artists.txt"
+    artists.write_text("First\nSecond\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "validate_config", Mock(return_value=[]))
+    provider = Mock()
+    monkeypatch.setattr(cli, "YTMusicDiscoveryProvider", Mock(return_value=provider))
+    provider.resolve_artist.side_effect = lambda request: ArtistIdentity(
+        request.query, request.query, request.query, 1.0,
+    )
+    failing = False
+
+    def get_releases(artist, *, complete):
+        assert complete
+        if failing and artist.resolved_name == "Second":
+            raise DiscoveryError("fixture timeout")
+        name = artist.resolved_name
+        return [Release(name, name, "album", f"MPREb_{name}", f"https://music.youtube.com/browse/MPREb_{name}",
+                        "ytmusicapi")]
+
+    provider.get_releases.side_effect = get_releases
+
+    def stage(command, **_kwargs):
+        album = Path(command[command.index("-o") + 1]).parent.parent / "Album"
+        album.mkdir(parents=True)
+        (album / "track.m4a").write_bytes(b"fixture")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    downloader = Mock(side_effect=stage)
+    monkeypatch.setattr(subprocess, "run", downloader)
+    base = ["download", "artists", str(artists), "--no-metadata-patch"]
+    args = base + ["--dry-run"] if dry_run else base
+    assert commands.main(base + ["--dry-run"]) == 0
+    failing = True
+    assert commands.main(args + ["--refresh-discovery"]) == 1
+    summary = json.loads((tmp_path / "state" / "summary.json").read_text())
+    assert summary["discovery_failures"] == 1 and summary["jobs_created"] == 1
+    assert downloader.call_count == (0 if dry_run else 1)
+
+    failing = False
+    assert commands.main(args) == 0
+    assert provider.resolve_artist.call_count == 6
+    assert commands.main(args) == 0
+    assert provider.resolve_artist.call_count == 6
+    assert downloader.call_count == (0 if dry_run else 2)
+
+
+def test_manual_cli_rejects_work_directory_used_by_another_process(tmp_path):
+    releases = tmp_path / "releases.txt"
+    releases.write_text("Test artist, MPREb_one\n", encoding="utf-8")
+    work = tmp_path / "work"
+    project = Path(__file__).resolve().parents[1]
+    command = [sys.executable, "-B", "-c",
+               "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+               "from ytmusic_artist_downloader.commands import main; raise SystemExit(main(sys.argv[1:]))",
+               str(project), "download", "releases", str(releases), "--dry-run"]
+    with directory_lock(work / ".ytmad-run.lock"):
+        blocked = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert blocked.returncode == 1
+    assert "Another download is using" in blocked.stderr
+    assert not (tmp_path / "state" / "summary.json").exists()
+    subprocess.run(command, cwd=tmp_path, check=True, timeout=10)
 
 
 @pytest.mark.parametrize("fail_fast, expected_failures", [(False, 2), (True, 1)])

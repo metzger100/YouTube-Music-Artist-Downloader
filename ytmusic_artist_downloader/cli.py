@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional
 
@@ -27,7 +28,7 @@ from .metadata import MetadataProcessor
 from .models import Release, RunSummary
 from .planner import JobState, Planner
 from .reporting import Reporter, setup_logging
-from .storage import StorageManager
+from .storage import StorageManager, directory_lock
 from . import utils
 
 
@@ -54,7 +55,7 @@ def add_download_options(parser: argparse.ArgumentParser, source: str | None = N
     else:
         inputs.add_argument("--direct-releases", help="File containing direct release URLs.")
     inputs.add_argument("--refresh-discovery", action="store_true",
-                        help="Ignore cached discovery data.")
+                        help="Fetch discovery data again and update the cache.")
     inputs.add_argument("--allow-low-confidence", action="store_true",
                         help="Allow low-confidence artist matches.")
 
@@ -91,7 +92,7 @@ def add_download_options(parser: argparse.ArgumentParser, source: str | None = N
 
     execution = parser.add_argument_group("execution")
     execution.add_argument("--dry-run", action="store_true",
-                           help="Resolve artists and create job plan, but do not download.")
+                           help="Preview downloads. Exit 1 if artist discovery is incomplete.")
     execution.add_argument("--fail-fast", action="store_true",
                            help="Stop scheduling new jobs after the first failed job.")
     execution.add_argument("--verbose", action="store_true", help="Print detailed logs.")
@@ -115,6 +116,10 @@ def run_discovery(
         inline_releases += parse_direct_releases_file(config.direct_releases_file)
 
     summary.artists_requested = len(artists)
+    manual = [manual_release(r) for r in inline_releases]
+    if not artists:
+        summary.releases_found = len(manual)
+        return manual
 
     # Fingerprint the artist input so a changed input file invalidates the
     # cache. Includes every identity-relevant field, not just the display name,
@@ -132,15 +137,14 @@ def run_discovery(
             for a in artists
         ]
     )
-    manual = [manual_release(r) for r in inline_releases]
-
     # Cache hit: reuse releases only if the input fingerprint matches.
     if config.discovery_cache and not config.refresh_discovery:
         cached = cache.load_releases(fingerprint)
-        if cached:
+        if cached is not None:
             reporter.log.info("Using cached discovery (%d releases).", len(cached))
             # Manual releases always merge in fresh (they bypass discovery).
             combined = cached + manual
+            summary.artists_resolved = len(artists)
             summary.releases_found = len(combined)
             return combined
 
@@ -154,10 +158,12 @@ def run_discovery(
         except DiscoveryNoMatchError as exc:
             reporter.log.warning("No match for %r: %s", req.query, exc)
             cache.record_error(errors.DISCOVERY_NO_MATCH, req.query, str(exc))
+            summary.discovery_failures += 1
             continue
         except errors.DiscoveryError as exc:
             reporter.log.warning("Discovery failed for %r: %s", req.query, exc)
             cache.record_error(errors.DISCOVERY_API_ERROR, req.query, str(exc))
+            summary.discovery_failures += 1
             continue
 
         if identity.confidence < config.confidence_threshold and not config.allow_low_confidence:
@@ -169,22 +175,24 @@ def run_discovery(
                 errors.DISCOVERY_LOW_CONFIDENCE, req.query,
                 f"confidence={identity.confidence}",
             )
+            summary.discovery_failures += 1
             continue
 
         identities.append(identity)
         summary.artists_resolved += 1
         try:
-            releases.extend(provider.get_releases(identity))
+            releases.extend(provider.get_releases(identity, complete=True))
         except errors.DiscoveryError as exc:
             reporter.log.warning("Release fetch failed for %s: %s",
                                  identity.resolved_name, exc)
             cache.record_error(errors.DISCOVERY_API_ERROR, identity.resolved_name, str(exc))
+            summary.discovery_failures += 1
 
     # Persist only the discovered (non-manual) releases under the fingerprint;
     # manual releases are appended afterwards so they are never cached against
     # the wrong input.
     if config.discovery_cache:
-        cache.save(identities, releases, fingerprint)
+        cache.save(identities, releases, fingerprint, complete=not summary.discovery_failures)
 
     combined = releases + manual
     summary.releases_found = len(combined)
@@ -278,7 +286,18 @@ def run_command(args: argparse.Namespace) -> int:
     except errors.ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+    with ExitStack() as locks:
+        try:
+            dirs = {path.resolve() for path in (config.work_dir, config.state_dir, config.cache_dir)}
+            for directory in sorted(dirs):
+                locks.enter_context(directory_lock(directory / ".ytmad-run.lock"))
+        except (errors.StorageError, OSError) as exc:
+            print(f"Cannot start download: {exc}", file=sys.stderr)
+            return 1
+        return _run_downloads(config, warnings)
 
+
+def _run_downloads(config: AppConfig, warnings: list[str]) -> int:
     setup_logging(config)
     reporter = Reporter(config)
     for w in warnings:
@@ -303,6 +322,9 @@ def run_command(args: argparse.Namespace) -> int:
     except errors.DiscoveryError as exc:
         reporter.log.error("Discovery error: %s", exc)
         return 1
+    if summary.discovery_failures:
+        reporter.log.error("Artist discovery incomplete (%d failed). Rerun to retry.",
+                           summary.discovery_failures)
 
     # Phase 4 (resume-aware).
     jobs = planner.create_jobs(releases)
@@ -324,7 +346,7 @@ def run_command(args: argparse.Namespace) -> int:
             reporter.log.info("  [%s] %s — %s", j.status, j.artist_name, j.release_title)
         summary.finished_at = utils.utc_now_iso()
         reporter.write_summary(summary)
-        return 0
+        return int(bool(summary.discovery_failures))
 
     downloader = Downloader(config, build_cookie_provider(config))
     storage = StorageManager(config.work_dir, config.output_dir, config.conflict_policy)
@@ -348,7 +370,7 @@ def run_command(args: argparse.Namespace) -> int:
     summary.finished_at = utils.utc_now_iso()
     reporter.write_summary(summary)
     reporter.print_final(summary)
-    return int(pool_failed or summary.jobs_failed > 0)
+    return int(pool_failed or summary.discovery_failures > 0 or summary.jobs_failed > 0)
 
 
 def _run_jobs(

@@ -236,13 +236,13 @@ class DiscoveryCache:
         self.releases_path = self.cache_dir / "releases.json"
         self.errors_path = self.cache_dir / "discovery-errors.jsonl"
 
-    def load_releases(self, fingerprint: str) -> list[Release]:
-        """Return cached releases only if the stored fingerprint matches."""
+    def load_releases(self, fingerprint: str) -> list[Release] | None:
+        """Return releases from a complete discovery of the same input."""
         payload = utils.read_json(self.releases_path, default=None)
         if not isinstance(payload, dict):
-            return []  # legacy/absent cache: treat as empty (safe)
-        if payload.get("input_hash") != fingerprint:
-            return []  # input changed: do not reuse
+            return None
+        if payload.get("input_hash") != fingerprint or payload.get("complete") is not True:
+            return None
         return [Release.from_dict(r) for r in payload.get("releases", [])]
 
     def save(
@@ -250,6 +250,8 @@ class DiscoveryCache:
         artists: list[ArtistIdentity],
         releases: list[Release],
         fingerprint: str,
+        *,
+        complete: bool = True,
     ) -> None:
         utils.write_json_atomic(
             self.artists_path,
@@ -263,6 +265,7 @@ class DiscoveryCache:
             {
                 "input_hash": fingerprint,
                 "artists": [a.resolved_name for a in artists],
+                "complete": complete,
                 "releases": [r.to_dict() for r in releases],
             },
         )

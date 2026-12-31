@@ -7,9 +7,12 @@ deletes or overwrites existing files.
 
 from __future__ import annotations
 
+import errno
 import filecmp
+import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
@@ -25,6 +28,29 @@ VALID_CONFLICT_POLICIES = frozenset(
 )
 
 AUDIO_SUFFIXES = (".m4a", ".mp3", ".opus", ".flac", ".ogg", ".aac", ".wav")
+
+
+@contextmanager
+def directory_lock(path: Path, *, wait: bool = False):
+    """Lock a stable file until its handle closes, including on process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                mode = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(lock, mode)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            raise StorageError(f"Another download is using {path.parent}") from exc
+        yield
 
 
 class StorageManager:
@@ -88,9 +114,8 @@ class StorageManager:
         """Publish the staged files, retaining the workspace until completion is recorded."""
         self.staged_audio(job)
         downloads = self.workspace_for(job) / "downloads"
-        self.output_root.mkdir(parents=True, exist_ok=True)
         published = []
-        with self._publish_lock:
+        with self._publish_lock, directory_lock(self.output_root / ".ytmad-publish.lock", wait=True):
             for artist in sorted(downloads.iterdir()):
                 destination = self.output_root / artist.name
                 if artist.is_dir():

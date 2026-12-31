@@ -376,6 +376,53 @@ def test_recommendation_verifies_recording_before_using_name_match(tmp_path):
         assert runner.importer.run.call_args.args[0].recording == RECORDING
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required to generate a silent test file")
+def test_sync_requires_matching_musicbrainz_recording_before_writing_id(tmp_path, monkeypatch):
+    from ytmusic_artist_downloader.metadata import RECORDING_ID_TAG
+
+    directory = tmp_path / "music"
+    official_song = dict(RESULT, title="MY SONG (feat. Guest)", duration_seconds=1,
+                         artists=[{"name": SONG.artist}, {"name": "Guest"}])
+    album = dict(ALBUM, tracks=[official_song])
+    recording = {
+        "id": RECORDING, "title": SONG.title, "length": 1000,
+        "artist-credit": [{"name": "Different credit spelling", "artist": {"name": SONG.artist}}],
+        "genres": [{"name": "rock", "count": 1}],
+        "releases": [{"title": SONG.album, "release-group": {"id": PLAYLIST, "primary-type": "Album"}}],
+    }
+
+    def download(job, workspace):
+        path = workspace / "downloads" / "track.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                        "-t", "1", str(path)], check=True)
+        return DownloadResult(job.job_id, True, 0, workspace / "out", workspace / "err", path.parent)
+
+    with sync.locked_state(tmp_path / "state") as db:
+        runner = sync.Sync(tmp_path, fake_server(), directory, db, False)
+        runner.catalog._client = Mock()
+        runner.catalog.client.search.return_value = [official_song]
+        runner.catalog.client.get_album.return_value = album
+        runner.mb.get = Mock()
+        monkeypatch.setattr(runner.importer.downloader, "download", download)
+        requested = replace(SONG, seconds=0)
+
+        for mismatch in ({"title": "Another track"}, {"artist-credit": [{"name": "Cover artist"}]},
+                         {"length": 9000}):
+            runner.mb.get.return_value = dict(recording, **mismatch)
+            runner.recommendation("on-repeat", requested)
+            assert runner.rows[-1]["status"] == "review"
+        assert not db.execute("SELECT * FROM imports").fetchall()
+        assert not list(directory.rglob("*.m4a"))
+
+        runner.mb.get.return_value = recording
+        runner.recommendation("on-repeat", requested)
+        song = album_tracks(album)[0]
+        audio = MP4(directory / library_path(song))
+        assert audio[RECORDING_ID_TAG] == [RECORDING.encode()]
+        assert audio["©nam"] == [official_song["title"]]
+        assert audio["©ART"] == [SONG.artist, "Guest"]
+
+
 def test_rate_limit_stops_new_work_and_preserves_pending_backfill(tmp_path, monkeypatch):
     inputs = tmp_path / "input"
     inputs.mkdir()

@@ -17,7 +17,7 @@ from uuid import UUID
 from requests import HTTPError
 
 from .config import DEFAULT_ALBUM_FIELDS
-from .library import Track, album_name, request_json
+from .library import Track, album_name, request_json, song_name
 from .utils import normalize_name, string_similarity
 
 LIVE = re.compile(r"(?:^live (?:at|from|in|on)\b|[\[(]\s*live\b|[-–—]\s*live\b)", re.I)
@@ -109,6 +109,18 @@ class MusicBrainz:
             # Large discographies can exhaust the expanded lookup. Validate
             # the album separately and get genres from its release group.
             recording = self.get(endpoint, inc="releases release-groups")
+        title = song_name(recording.get("title") or "")
+        credits = {
+            normalize_name(name)
+            for credit in recording.get("artist-credit") or []
+            for name in (credit.get("name"), (credit.get("artist") or {}).get("name"))
+            if name
+        }
+        duration = (recording.get("length") or 0) / 1000
+        if (title and title != song_name(track.title)
+                or credits and credits.isdisjoint(map(normalize_name, track.artists))
+                or duration and track.seconds and abs(duration - track.seconds) > 5):
+            return AlbumInfo()
         if re.search(r"\blive\b", recording.get("disambiguation", ""), re.I):
             return AlbumInfo("Live")
         releases = [
@@ -130,7 +142,10 @@ class MusicBrainz:
         info = _classify(group, recording, group, releases[0], _credit(recording).get("artist", {}))
         if info.allowed and not info.genres:
             info = self.group(info.group_id)
-        return replace(info, recording_id=recording.get("id", ""))
+        # A partial lookup can classify the release without verifying the recording.
+        if title and credits:
+            return replace(info, recording_id=recording.get("id") or "")
+        return info
 
     def album(self, artist: str, album: str, titles: list[str]) -> AlbumInfo:
         if not album or not artist:

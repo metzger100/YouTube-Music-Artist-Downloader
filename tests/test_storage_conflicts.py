@@ -83,15 +83,17 @@ def test_merge_safe_never_overwrites(tmp_path):
     assert alt.is_file()
 
 
-def test_parallel_merge_safe_preserves_every_track(tmp_path, monkeypatch):
+@pytest.mark.parametrize("separate_publishers", [False, True])
+def test_parallel_merge_safe_preserves_every_track(tmp_path, monkeypatch, separate_publishers):
     sm = StorageManager(tmp_path / "work", tmp_path / "music", "merge-safe")
     filename = "01 - Song.m4a"
     album = sm.output_root / "Artist" / "Album"
     album.mkdir(parents=True)
     (album / filename).write_bytes(b"original")
     jobs = [_job(tmp_path, job_id) for job_id in ("first", "second")]
-    for job in jobs:
-        staged = _populate(sm.prepare_job_workspace(job))
+    publishers = [sm, StorageManager(tmp_path / "other-work", sm.output_root) if separate_publishers else sm]
+    for publisher, job in zip(publishers, jobs):
+        staged = _populate(publisher.prepare_job_workspace(job))
         (staged / filename).write_bytes(job.job_id.encode())
 
     start = Barrier(2, timeout=5)
@@ -107,13 +109,13 @@ def test_parallel_merge_safe_preserves_every_track(tmp_path, monkeypatch):
                 pass
         return copy(source, destination)
 
-    def finalize(job):
+    def finalize(publisher, job):
         start.wait()
-        return sm.finalize_job(job)
+        return publisher.finalize_job(job)
 
     monkeypatch.setattr(storage.shutil, "copy2", competing_copy)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(finalize, jobs))
+        list(pool.map(finalize, publishers, jobs))
     assert (album / filename).read_bytes() == b"original"
     assert sorted(path.read_bytes() for path in album.glob("*.m4a")) == [b"first", b"original", b"second"]
 

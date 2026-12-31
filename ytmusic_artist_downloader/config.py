@@ -8,6 +8,7 @@ discovers, never touches cookies beyond checking that a file exists.
 from __future__ import annotations
 
 import shlex
+import tempfile
 import shutil
 import sys
 from dataclasses import dataclass
@@ -89,7 +90,7 @@ def build_config(args) -> AppConfig:
         cookie_file=cookie_file,
         download_workers=int(args.workers),
         concurrent_fragments=int(args.concurrent_fragments),
-        discovery_cache=not args.refresh_discovery,
+        discovery_cache=True,
         fail_fast=bool(args.fail_fast),
         conflict_policy=args.conflict_policy,
         allow_low_confidence=bool(args.allow_low_confidence),
@@ -112,10 +113,9 @@ def _ensure_writable_dir(path: Path, label: str) -> None:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ConfigError(f"{label} directory could not be created: {path} ({exc})")
-    probe = path / ".write-test"
     try:
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        with tempfile.TemporaryFile(dir=path) as probe:
+            probe.write(b"ok")
     except OSError as exc:
         raise ConfigError(f"{label} directory is not writable: {path} ({exc})")
 

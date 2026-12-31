@@ -38,7 +38,7 @@ def test_finalize_moves_audio(tmp_path):
     job = _job(tmp_path)
     ws = sm.prepare_job_workspace(job)
     _populate(ws)
-    sm.finalize_job(job, result=None)
+    sm.finalize_job(job)
     assert (tmp_path / "music" / "Artist" / "Album" / "01 - Song.m4a").is_file()
 
 
@@ -49,7 +49,7 @@ def test_partial_file_blocks_finalize(tmp_path):
     d = _populate(ws)
     (d / "01 - Song.m4a.part").write_text("incomplete", encoding="utf-8")
     with pytest.raises(StorageError):
-        sm.finalize_job(job, result=None)
+        sm.finalize_job(job)
 
 
 def test_no_audio_blocks_finalize(tmp_path):
@@ -61,7 +61,7 @@ def test_no_audio_blocks_finalize(tmp_path):
     (d / "cover.webp").write_text("img", encoding="utf-8")
     # leftover webp is itself a partial marker -> StorageError
     with pytest.raises(StorageError):
-        sm.finalize_job(job, result=None)
+        sm.finalize_job(job)
 
 
 def test_merge_safe_never_overwrites(tmp_path):
@@ -74,7 +74,7 @@ def test_merge_safe_never_overwrites(tmp_path):
     job = _job(tmp_path)
     ws = sm.prepare_job_workspace(job)
     _populate(ws)  # same path, content "audio"
-    sm.finalize_job(job, result=None)
+    sm.finalize_job(job)
 
     # original must be untouched
     assert existing.read_text(encoding="utf-8") == "ORIGINAL"
@@ -96,22 +96,22 @@ def test_parallel_merge_safe_preserves_every_track(tmp_path, monkeypatch):
 
     start = Barrier(2, timeout=5)
     move_race = Barrier(2, timeout=1)
-    move = storage.shutil.move
+    copy = storage.shutil.copy2
 
-    def competing_move(source, destination):
+    def competing_copy(source, destination):
         if Path(source).suffix == ".m4a":
             # Without publication locking, both workers can pick the same name.
             try:
                 move_race.wait()
             except BrokenBarrierError:
                 pass
-        return move(source, destination)
+        return copy(source, destination)
 
     def finalize(job):
         start.wait()
-        return sm.finalize_job(job, result=None)
+        return sm.finalize_job(job)
 
-    monkeypatch.setattr(storage.shutil, "move", competing_move)
+    monkeypatch.setattr(storage.shutil, "copy2", competing_copy)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(finalize, jobs))
     assert (album / filename).read_bytes() == b"original"
@@ -120,16 +120,58 @@ def test_parallel_merge_safe_preserves_every_track(tmp_path, monkeypatch):
 
 def test_skip_existing_keeps_original(tmp_path):
     sm = StorageManager(tmp_path / "work", tmp_path / "music", "skip-existing")
-    existing = tmp_path / "music" / "Artist"
+    existing = tmp_path / "music" / "Artist" / "Album"
     existing.mkdir(parents=True)
     (existing / "marker.txt").write_text("keep", encoding="utf-8")
 
     job = _job(tmp_path)
     ws = sm.prepare_job_workspace(job)
     _populate(ws)
-    sm.finalize_job(job, result=None)
-    # original Artist folder content preserved
+    assert sm.finalize_job(job) == []
     assert (existing / "marker.txt").read_text(encoding="utf-8") == "keep"
+    job = _job(tmp_path, "second")
+    _populate(sm.prepare_job_workspace(job), album="New album")
+    assert sm.finalize_job(job) == [existing.parent / "New album" / "01 - Song.m4a"]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_replace_existing_preserves_other_albums_and_recovers(tmp_path, monkeypatch, interrupt):
+    sm = StorageManager(tmp_path / "work", tmp_path / "music", "replace-existing")
+    artist = sm.output_root / "Artist"
+    old_album = artist / "Album"
+    old_album.mkdir(parents=True)
+    (old_album / "old.m4a").write_bytes(b"old")
+    unrelated = artist / "Unrelated album"
+    unrelated.mkdir()
+    (unrelated / "other.m4a").write_bytes(b"other")
+    job = _job(tmp_path)
+    _populate(sm.prepare_job_workspace(job))
+    backup = sm._replacement_backup(old_album, job)
+
+    if interrupt:
+        # A forced stop after moving the original aside leaves the backup
+        # available. The next process can finish publishing from staging.
+        old_album.rename(backup)
+    else:
+        rename = Path.rename
+
+        def fail_final_rename(src, dest):
+            if src.name == "release":
+                assert (backup / "old.m4a").read_bytes() == b"old"
+                raise OSError("injected final rename failure")
+            return rename(src, dest)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "rename", fail_final_rename)
+            with pytest.raises(OSError, match="injected"):
+                sm.finalize_job(job)
+        assert (old_album / "old.m4a").read_bytes() == b"old"
+
+    sm = StorageManager(tmp_path / "work", tmp_path / "music", "replace-existing")
+    assert sm.finalize_job(job) == [old_album / "01 - Song.m4a"]
+    assert not (old_album / "old.m4a").exists()
+    assert not backup.exists()
+    assert (unrelated / "other.m4a").read_bytes() == b"other"
 
 
 def test_cleanup_removes_workspace(tmp_path):

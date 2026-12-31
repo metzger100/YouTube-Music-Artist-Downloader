@@ -38,7 +38,9 @@ def test_command_includes_safe_defaults(tmp_path):
     cfg = _config(tmp_path)
     cmd = build_command(_job(tmp_path), cfg, NoCookieProvider(), tmp_path / "ws")
     assert cmd[0] == "yt-dlp"
-    assert "--download-archive" in cmd
+    assert "--download-archive" not in cmd
+    assert "--no-download-archive" in cmd
+    assert "--abort-on-unavailable-fragments" in cmd
     assert "--continue" in cmd
     assert "--no-abort-on-error" in cmd
     assert "--extract-audio" in cmd

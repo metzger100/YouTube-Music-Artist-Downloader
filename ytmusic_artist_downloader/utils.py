@@ -160,22 +160,35 @@ def write_json_atomic(path: Path, data: Any) -> None:
             os.unlink(tmp_name)
 
 
-def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+def append_jsonl(path: Path, record: dict[str, Any], *, durable: bool = False) -> None:
     """Append one JSON record as a line. Append-only files are crash-friendly."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
+    with path.open("ab+" if durable else "ab") as fh:
+        if durable and fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+        fh.write(line)
+        if durable:
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with path.open("rb") as fh:
             for line in fh:
                 line = line.strip()
                 if line:
-                    records.append(json.loads(line))
+                    try:
+                        record = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue  # An interrupted append may leave a torn record.
+                    if isinstance(record, dict):
+                        records.append(record)
     except FileNotFoundError:
         return []
     return records

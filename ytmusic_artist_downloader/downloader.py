@@ -77,7 +77,9 @@ def build_command(
         cmd += ["--no-playlist", "--audio-quality", "0"]
         output_template = str(Path(workspace) / "track.%(ext)s")
     else:
-        cmd += ["--download-archive", str(config.download_archive)]
+        # A video can occur on multiple releases. Resume with staged files
+        # instead of skipping videos downloaded by another job.
+        cmd += ["--no-download-archive", "--no-overwrites", "--abort-on-unavailable-fragments"]
     cmd += ["--concurrent-fragments", str(config.concurrent_fragments)]
 
     if config.extract_audio:

@@ -54,7 +54,7 @@ class Reporter:
 
     def job_finished(self, job: DownloadJob, result: DownloadResult) -> None:
         if result.success:
-            self.log.info("  done: %s", job.release_title)
+            self.log.info("  downloaded to staging: %s", job.release_title)
         else:
             self.log.warning(
                 "  failed (%s, rc=%s): %s",

@@ -1,5 +1,6 @@
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -118,3 +119,62 @@ def test_unexpected_download_exception_is_a_failed_job(tmp_path, monkeypatch):
     assert commands.main(["download", "releases", str(releases)]) == 1
     jobs = json.loads((tmp_path / "state" / "jobs.json").read_text())
     assert jobs[0]["status"] == "failed"
+
+
+def test_release_jobs_publish_shared_tracks_to_both_albums(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    releases = tmp_path / "releases.txt"
+    releases.write_text("Test artist, MPREb_one\nTest artist, MPREb_two\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "validate_config", Mock(return_value=[]))
+    archived = set()
+
+    def download(command, **_kwargs):
+        release = command[-1].rsplit("/", 1)[-1]
+        album = Path(command[command.index("-o") + 1]).parent.parent / release
+        album.mkdir(parents=True, exist_ok=True)
+        for track in ("shared", release):
+            if "--download-archive" not in command or track not in archived:
+                (album / f"{track}.m4a").write_bytes(track.encode())
+                archived.add(track)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    runner = Mock(side_effect=download)
+    monkeypatch.setattr(subprocess, "run", runner)
+    args = ["download", "releases", str(releases), "--no-metadata-patch"]
+    assert commands.main(args) == 0
+    for release in ("MPREb_one", "MPREb_two"):
+        assert sorted(path.stem for path in (tmp_path / "music" / "Test artist" / release).glob("*.m4a")) == [
+            release, "shared",
+        ]
+    assert commands.main(args) == 0
+    assert runner.call_count == 2
+    assert commands.main(args + ["--output-dir", "another-library"]) == 0
+    assert runner.call_count == 4
+    assert len(list((tmp_path / "another-library").rglob("*.m4a"))) == 4
+
+
+def test_manual_release_retries_failed_completion_write_without_republishing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    releases = tmp_path / "releases.txt"
+    releases.write_text("Test artist, MPREb_one\n", encoding="utf-8")
+    existing = tmp_path / "music" / "Test artist" / "Album" / "track.m4a"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"original")
+    monkeypatch.setattr(cli, "validate_config", Mock(return_value=[]))
+
+    def download(command, **_kwargs):
+        album = Path(command[command.index("-o") + 1]).parent.parent / "Album"
+        album.mkdir(parents=True)
+        (album / "track.m4a").write_bytes(b"download")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    runner = Mock(side_effect=download)
+    monkeypatch.setattr(subprocess, "run", runner)
+    args = ["download", "releases", str(releases), "--no-metadata-patch"]
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.JobState, "mark_release_complete", Mock(side_effect=OSError("test I/O failure")))
+        assert commands.main(args) == 1
+    assert commands.main(args) == 0
+    runner.assert_called_once()
+    assert [path.read_bytes() for path in sorted(existing.parent.glob("*.m4a"))] == [b"download", b"original"]
+    assert cli.JobState(tmp_path / "state").completed_job_ids(tmp_path / "music")

@@ -16,11 +16,12 @@ from requests import HTTPError
 
 from ytmusic_artist_downloader import library, sync
 from ytmusic_artist_downloader.discovery import YTMusicDiscoveryProvider, DiscoveryError
+from ytmusic_artist_downloader.errors import RateLimitError
 from ytmusic_artist_downloader.imports import album_tracks, match_song, library_path, publish, resolve_song
 from ytmusic_artist_downloader.library import Jellyfin, ListenBrainz, Track, TrackIndex
 from ytmusic_artist_downloader.livealbumtagger import AlbumInfo, MusicBrainz, is_live_album, match_tracks
 from ytmusic_artist_downloader.models import ArtistIdentity, ArtistRequest, DownloadResult
-from ytmusic_artist_downloader.utils import make_job_id
+from ytmusic_artist_downloader.utils import append_jsonl, make_job_id
 
 RECORDING = "00000000-0000-0000-0000-000000000001"
 PLAYLIST = "00000000-0000-0000-0000-000000000002"
@@ -267,17 +268,33 @@ def test_plan_baseline_and_new_release_retry(tmp_path):
         artist = ArtistRequest("a", provided_browse_id="channel")
         albums = [{"title": "old", "browseId": "MPRE1"}]
         runner.catalog.client.get_artist.return_value = {"albums": {"results": albums}}
-        runner.watch(artist, set(), False)
+        runner.watch(artist, False)
         assert not db.execute("SELECT * FROM watched").fetchall()
         runner.plan = False
-        runner.watch(artist, set(), False)
+        runner.watch(artist, False)
         albums.append({"title": "new", "browseId": "MPRE2", "type": "EP"})
         runner.release = Mock(side_effect=[RuntimeError("test"), True])
         for _ in range(3):
-            runner.watch(artist, set(), False)
+            runner.watch(artist, False)
         assert runner.release.call_count == 2
         assert runner.release.call_args.args[0].release_type == "ep"
         assert db.execute("SELECT count(*) FROM watched").fetchone()[0] == 2
+
+
+def test_watch_checks_library_despite_legacy_manual_completion(tmp_path):
+    artist = ArtistIdentity("Example", "Example", "UC1", 1)
+    release = SimpleNamespace(artist_name=artist.resolved_name, browse_id="MPRE1",
+                              url="https://music.youtube.com/browse/MPRE1")
+    state = tmp_path / "state"
+    append_jsonl(state / "completed-releases.jsonl", {
+        "job_id": make_job_id(release.artist_name, release.url), "release_url": release.url,
+    })
+    with sync.locked_state(state) as db:
+        runner = sync.Sync(tmp_path, fake_server(), tmp_path / "jellyfin", db, False)
+        runner.release = Mock(return_value=True)
+        assert runner.watch_releases(artist, [release], True)
+        runner.release.assert_called_once_with(release)
+        assert db.execute("SELECT * FROM watched").fetchall() == [("UC1", "MPRE1")]
 
 
 @pytest.mark.parametrize("failure", ["catalogue", "release"])
@@ -336,6 +353,54 @@ def test_sync_plan_only_and_live_decision(tmp_path):
         runner.importer.run.assert_not_called()
         server.notify.assert_not_called()
         assert not db.execute("SELECT * FROM imports").fetchall()
+
+
+def test_recommendation_verifies_recording_before_using_name_match(tmp_path):
+    server = fake_server()
+    server.index.add(replace(SONG, recording=PLAYLIST))
+    with sync.locked_state(tmp_path / "state") as db:
+        runner = sync.Sync(tmp_path, server, tmp_path, db, False)
+        runner.catalog._client = Mock()
+        runner.catalog.client.search.return_value = [RESULT]
+        runner.catalog.client.get_album.return_value = ALBUM
+        runner.importer.run = Mock(return_value="file.m4a")
+
+        runner.mb.recording = Mock(return_value=AlbumInfo("Album"))
+        runner.recommendation("daily-jams", SONG)
+        assert runner.rows[-1]["status"] == "review"
+        runner.importer.run.assert_not_called()
+
+        runner.mb.recording.return_value = AlbumInfo("Album", recording_id=RECORDING)
+        runner.recommendation("daily-jams", SONG)
+        assert runner.rows[-1]["status"] == "imported"
+        assert runner.importer.run.call_args.args[0].recording == RECORDING
+
+
+def test_rate_limit_stops_new_work_and_preserves_pending_backfill(tmp_path, monkeypatch):
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    (inputs / "artists.txt").write_text("Example Artist\n", encoding="utf-8")
+    client = Mock()
+    client.latest.return_value = {"daily-jams": "daily", "weekly-jams": "weekly"}
+    client.tracks.return_value = [SONG, replace(SONG, title="Another")]
+    monkeypatch.setattr(sync, "ListenBrainz", Mock(return_value=client))
+    batch = Mock()
+    monkeypatch.setattr(sync, "AlbumArtistWatch", batch)
+    jellyfin = fake_server()
+
+    with sync.locked_state(tmp_path / "state") as db:
+        with db:
+            db.execute("INSERT INTO imports(path, track) VALUES ('pending.m4a', '{}')")
+        runner = sync.Sync(tmp_path, jellyfin, tmp_path, db, False)
+        runner.recommendation = Mock(side_effect=RateLimitError("fixture rate limit"))
+        runner.watch = Mock()
+        assert runner.run("example", ["daily-jams", "weekly-jams"], True, False, album_artist_batch=2) == 1
+        client.tracks.assert_called_once_with("daily-jams", "daily")
+        runner.recommendation.assert_called_once_with("daily-jams", SONG)
+        runner.watch.assert_not_called()
+        batch.assert_not_called()
+        jellyfin.notify.assert_called_once_with(["pending.m4a"])
+        assert db.execute("SELECT count(*) FROM backfills").fetchone() == (1,)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required to generate a silent test file")

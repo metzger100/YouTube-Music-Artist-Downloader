@@ -47,7 +47,10 @@ from the release. The first album artist determines the destination folder.
 
 The worker uses yt-dlp and FFmpeg to prepare M4A files, applies the album tags,
 then publishes each file without overwriting an existing path. It reports new
-paths to Jellyfin. If you use [Explo](https://github.com/LumePart/Explo), keep
+paths to Jellyfin. Manual releases are checked against the Jellyfin library
+like other existing music. A rate limit ends new work for that pass and
+pending Jellyfin notifications can still be sent. If you use
+[Explo](https://github.com/LumePart/Explo), keep
 `--download-mode skip` and let Explo rebuild the playlists after indexing.
 
 ## Docker Compose quick start
@@ -255,16 +258,19 @@ ytmad download releases releases.txt
 ytmad download artists --help
 ```
 
-- **Resume** by repeating the command. `state/jobs.json` and
-  `state/completed-releases.jsonl` track release completion. The yt-dlp archive
-  tracks individual songs. A run with failed jobs exits with code 1. Check
-  `state/failed-jobs.jsonl` for details.
+- **Resume** by repeating the command. Downloads resume from their own
+  workspaces. The completion log records published files for each output
+  directory. Releases with missing files or older completion records without
+  file paths are checked again. A run with failed jobs exits with code 1.
+  Check `state/failed-jobs.jsonl` for details.
 - **Discovery** uses an input-specific cache. Use `--refresh-discovery` to
   check for new releases. `--fail-fast` stops scheduling jobs after a failure.
 - **Storage** defaults to `music/` with the `merge-safe` conflict policy.
-  The planned artist controls the manual output folder. For uniquely matched
-  tracks the CLI applies YouTube Music album tags before moving staged files.
-  Use `--no-metadata-patch` to keep extractor tags.
+  The planned artist controls the manual output folder. Conflict policies
+  apply to individual release folders. `replace-existing` prepares the new
+  release before moving the old copy aside. Staged audio stays in the work
+  directory until publication completes. Use `--no-metadata-patch` to keep
+  extractor tags for uniquely matched tracks.
 - **Authentication** defaults to `--auth none`. For an authorized session,
   use `--auth cookies --cookies /path/to/cookies.txt` with a Netscape cookie file.
   Keep session files private.

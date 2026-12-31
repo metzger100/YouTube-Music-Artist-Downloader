@@ -66,7 +66,7 @@ def add_download_options(parser: argparse.ArgumentParser, source: str | None = N
     storage.add_argument("--conflict-policy", default="merge-safe",
                          choices=["merge-safe", "rename-existing", "rename-new",
                                   "replace-existing", "skip-existing"],
-                         help="Folder conflict policy. Default: merge-safe")
+                         help="Release folder conflict policy. Default: merge-safe")
 
     p = parser.add_argument_group("yt-dlp")
     p.add_argument("--auth", choices=["none", "cookies"], default="none",
@@ -206,26 +206,48 @@ def _process_job(
     state.append_event(running)
 
     workspace = storage.prepare_job_workspace(job)
-    result = downloader.download(job, workspace)
-    reporter.job_finished(job, result)
+    downloads = workspace / "downloads"
+    ready = workspace / "ready.json"
+    saved_files = utils.read_json(ready)
+    reuse_staging = False
+    if isinstance(saved_files, list):
+        try:
+            staged = storage.staged_audio(job)
+            reuse_staging = saved_files == sorted(str(path.relative_to(downloads)) for path in staged)
+        except errors.StorageError:
+            pass
 
-    if not result.success:
-        record = reporter.record_failed_job(job, result, result.error_category or
-                                             errors.YT_DLP_ERROR)
-        failed = job.with_status("failed")
-        state.append_event(failed)
-        return failed, record
+    result = None
+    if not reuse_staging:
+        ready.unlink(missing_ok=True)
+        result = downloader.download(job, workspace)
+        reporter.job_finished(job, result)
+        if not result.success:
+            record = reporter.record_failed_job(job, result, result.error_category or errors.YT_DLP_ERROR)
+            failed = job.with_status("failed")
+            state.append_event(failed)
+            return failed, record
 
-    # Postprocessing (Phase 6).
     try:
-        downloads = workspace / "downloads"
-        metadata.process_release_folder(downloads, job.release_url)
-        if config.fix_covers:
-            from .covers import cover_files, fix_file
+        expected = storage.staged_audio(job)
+        if not reuse_staging:
+            metadata.process_release_folder(downloads, job.release_url)
+            if config.fix_covers:
+                from .covers import cover_files, fix_file
 
-            for path in cover_files(downloads):
-                fix_file(path)
-        storage.finalize_job(job, result)
+                for path in cover_files(downloads):
+                    fix_file(path)
+            utils.write_json_atomic(ready, sorted(str(path.relative_to(downloads)) for path in expected))
+        published = storage.finalize_job(job)
+        if len(set(published)) == len(expected):
+            finished = job.with_status("done")
+            state.mark_release_complete(finished, published)
+            reporter.log.info("  published: %s", job.release_title)
+        elif config.conflict_policy == "skip-existing":
+            finished = job.with_status("skipped")
+            reporter.log.info("  skipped existing release: %s", job.release_title)
+        else:
+            raise errors.StorageError("The published audio files do not match the staged release")
         storage.cleanup_job(job)
     except Exception as exc:  # noqa: BLE001
         category = (
@@ -239,10 +261,8 @@ def _process_job(
         state.append_event(failed)
         return failed, record
 
-    done = job.with_status("done")
-    state.append_event(done)
-    state.mark_release_complete(done)
-    return done, None
+    state.append_event(finished)
+    return finished, None
 
 
 # ── Main ─────────────────────────────────────────────────────────────────--
@@ -272,7 +292,7 @@ def run_command(args: argparse.Namespace) -> int:
 
     cache = DiscoveryCache(config.cache_dir)
     state = JobState(config.state_dir)
-    planner = Planner(config.output_dir, completed_job_ids=state.completed_job_ids())
+    planner = Planner(config.output_dir, completed_job_ids=state.completed_job_ids(config.output_dir))
 
     # Phase 3 (guard the input/discovery boundary so bad input is a clean exit).
     try:
@@ -285,8 +305,7 @@ def run_command(args: argparse.Namespace) -> int:
         return 1
 
     # Phase 4 (resume-aware).
-    existing = state.load_jobs()
-    jobs = planner.create_jobs(releases, existing_jobs=existing)
+    jobs = planner.create_jobs(releases)
     state.save_jobs(jobs)
     summary.jobs_created = len(jobs)
 
@@ -370,6 +389,8 @@ def _run_jobs(
                 final_jobs[updated.job_id] = updated
                 if updated.status == "done":
                     summary.jobs_done += 1
+                elif updated.status == "skipped":
+                    summary.jobs_skipped += 1
                 elif updated.status == "failed":
                     summary.jobs_failed += 1
                     if config.fail_fast and not stop:

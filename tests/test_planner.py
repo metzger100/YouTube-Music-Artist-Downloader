@@ -2,7 +2,7 @@ from pathlib import Path
 
 from ytmusic_artist_downloader.models import Release
 from ytmusic_artist_downloader.planner import JobState, Planner
-from ytmusic_artist_downloader.utils import make_job_id
+from ytmusic_artist_downloader.utils import append_jsonl, make_job_id
 
 
 def _release(title, url, artist="Artist", browse_id=""):
@@ -53,26 +53,29 @@ def test_jobs_sorted_deterministically(tmp_path):
     assert [j.job_id for j in jobs1] == [j.job_id for j in jobs2]
 
 
-def test_existing_done_jobs_preserved(tmp_path):
-    planner = Planner(tmp_path / "music")
-    rels = [_release("X", "https://music.youtube.com/browse/MPREX")]
-    first = planner.create_jobs(rels)
-    done = [first[0].with_status("done")]
-    second = planner.create_jobs(rels, existing_jobs=done)
-    assert second[0].status == "done"
-
-
 def test_completed_marker_skips(tmp_path):
-    # A release recorded in the completed-releases marker is planned as done.
     state = JobState(tmp_path / "state")
-    planner = Planner(tmp_path / "music")
+    root = tmp_path / "music"
+    root.mkdir()
+    planner = Planner(root)
     rels = [_release("Z", "https://music.youtube.com/browse/MPREZ", browse_id="MPREZ")]
-    jobs = planner.create_jobs(rels)
-    state.mark_release_complete(jobs[0])
+    job = planner.create_jobs(rels)[0]
+    track = root / "track.m4a"
+    track.write_bytes(b"audio")
+    append_jsonl(state.completed_releases, {"job_id": job.job_id, "release_url": job.release_url})
+    state.save_jobs([job.with_status("done")])
+    assert not state.completed_job_ids(root)
+    with state.completed_releases.open("ab") as log:
+        log.write(b'{"truncated":')
 
-    planner2 = Planner(tmp_path / "music", completed_job_ids=state.completed_job_ids())
+    state.mark_release_complete(job, [track])
+    restarted = JobState(state.state_dir)
+    planner2 = Planner(root, completed_job_ids=restarted.completed_job_ids(root))
     jobs2 = planner2.create_jobs(rels)
     assert jobs2[0].status == "done"
+    assert not restarted.completed_job_ids(tmp_path / "other")
+    track.unlink()
+    assert not restarted.completed_job_ids(root)
 
 
 def test_job_state_roundtrip(tmp_path):

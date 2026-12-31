@@ -4,11 +4,9 @@ Converts discovered releases into deterministic download jobs and owns job
 state. The downloader only *consumes* jobs; it never creates or mutates the
 plan files.
 
-Release-level resume is driven by **our own** state — ``state/jobs.json`` and a
-``state/completed-releases.jsonl`` marker written when a release finishes
-postprocessing. yt-dlp's download archive stores per-track IDs and is NOT a
-reliable signal that a whole release is complete, so it is not used here for
-release-level skipping.
+Release-level resume uses a completion record written after publication.
+The job snapshot is used for reporting and the completion record is checked
+against the files in the requested output directory.
 """
 
 from __future__ import annotations
@@ -57,23 +55,37 @@ class JobState:
         with self._lock:
             utils.append_jsonl(self.failed_jobs, record)
 
-    def mark_release_complete(self, job: DownloadJob) -> None:
-        """Write a durable release-completion marker (Section 10 resume)."""
+    def mark_release_complete(self, job: DownloadJob, published: list[Path]) -> None:
+        root = job.output_root.resolve()
+        files = sorted({str(path.resolve().relative_to(root)) for path in published})
+        if not files or not all((root / file).is_file() for file in files):
+            raise OSError("Some published audio files could not be verified")
         with self._lock:
             utils.append_jsonl(
                 self.completed_releases,
                 {
                     "job_id": job.job_id,
                     "release_url": job.release_url,
+                    "output_root": str(root),
+                    "files": files,
                     "completed_at": utils.utc_now_iso(),
                 },
+                durable=True,
             )
 
-    def completed_job_ids(self) -> set[str]:
-        return {
-            rec.get("job_id", "")
+    def completed_job_ids(self, output_root: Path) -> set[str]:
+        root = output_root.resolve()
+        records = {
+            rec["job_id"]: rec["files"]
             for rec in utils.read_jsonl(self.completed_releases)
-            if rec.get("job_id")
+            if (isinstance(rec.get("job_id"), str) and rec.get("output_root") == str(root)
+                and isinstance(rec.get("files"), list))
+        }
+        return {
+            job_id for job_id, files in records.items()
+            if files and all(isinstance(file, str) and not Path(file).is_absolute()
+                             and (root / file).resolve().is_relative_to(root) and (root / file).is_file()
+                             for file in files)
         }
 
 
@@ -89,29 +101,17 @@ class Planner:
         # Release-level completion comes from our own marker file, not yt-dlp.
         self.completed_job_ids = set(completed_job_ids or set())
 
-    def create_jobs(
-        self,
-        releases: list[Release],
-        existing_jobs: list[DownloadJob] | None = None,
-    ) -> list[DownloadJob]:
+    def create_jobs(self, releases: list[Release]) -> list[DownloadJob]:
         """Build the deduplicated, deterministic job list.
 
         - duplicate releases collapse to a single job (same job_id)
-        - jobs already marked ``done`` in ``existing_jobs`` keep that status
         - jobs present in the completed-releases marker are marked ``done``
         """
-        existing_by_id = {j.job_id: j for j in (existing_jobs or [])}
-
         jobs: dict[str, DownloadJob] = {}
         for rel in releases:
             job_id = utils.make_job_id(rel.artist_name, rel.url)
             if job_id in jobs:
                 continue  # deduplicate
-
-            prior = existing_by_id.get(job_id)
-            status = "pending"
-            if (prior and prior.status == "done") or job_id in self.completed_job_ids:
-                status = "done"
 
             jobs[job_id] = DownloadJob(
                 job_id=job_id,
@@ -120,7 +120,7 @@ class Planner:
                 release_type=rel.release_type,
                 release_url=rel.url,
                 output_root=self.output_root,
-                status=status,
+                status="done" if job_id in self.completed_job_ids else "pending",
             )
 
         # Deterministic ordering by job_id keeps jobs.json stable across runs.

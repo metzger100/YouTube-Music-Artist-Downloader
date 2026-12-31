@@ -24,8 +24,7 @@ from .imports import Importer, album_tracks, match_song, resolve_song
 from .inputs import parse_artists_file
 from .library import PLAYLISTS, Jellyfin, ListenBrainz, Track
 from .livealbumtagger import LIVE, MusicBrainz
-from .planner import JobState
-from .utils import make_job_id, read_json, utc_now_iso, write_json_atomic
+from .utils import read_json, utc_now_iso, write_json_atomic
 
 log = logging.getLogger("ytmad.sync")
 
@@ -109,7 +108,7 @@ class Sync:
     def recommendation(self, source: str, track: Track):
         if not all(track.key):
             self.record(source, "review", track.artist, track.title, "missing metadata")
-        elif track in self.index:
+        elif track.recording.lower() in self.index.recordings or (not track.recording and track in self.index):
             self.record(source, "present", track.artist, track.title)
         else:
             results = self.catalog.client.search(f"{track.artist} {track.title}", filter="songs")
@@ -126,21 +125,26 @@ class Sync:
                 self.record(source, "live", song.artist, song.title)
                 return
             self.jellyfin.load(song.artists)
-            if song in self.index:
+            if song.video in self.index.videos or (not track.recording and song in self.index):
                 self.record(source, "present", song.artist, song.title)
                 return
             info = self.mb.recording(song, hint=track.recording)
-            if info.allowed:
+            if (info.allowed and track.recording and not info.recording_id and song in self.index
+                    and replace(song, recording=track.recording) not in self.index):
+                self.record(source, "review", song.artist, song.title, "unverified recording ID")
+            elif info.allowed:
                 self.accept(source, replace(song, recording=info.recording_id), info)
             else:
                 status = "live" if info.kind == "Live" else "review"
                 self.record(source, status, song.artist, song.title, f"MusicBrainz: {info.kind}")
 
-    def playlists(self, client: ListenBrainz, kinds: list[str]):
+    def playlists(self, client: ListenBrainz, kinds: list[str]) -> bool:
         try:
             latest = client.latest(set(kinds) - {"on-repeat"})
         except Exception as exc:
             self.record("listenbrainz", "error", detail=str(exc))
+            if is_rate_limit(exc):
+                return True
             latest = {}
         for kind in kinds:
             if kind != "on-repeat" and kind not in latest:
@@ -151,12 +155,17 @@ class Sync:
                 self.jellyfin.load(t.artist for t in tracks if t.artist)
             except Exception as exc:
                 self.record(kind, "error", detail=str(exc))
+                if is_rate_limit(exc):
+                    return True
                 continue
             for track in tracks:
                 try:
                     self.recommendation(kind, track)
                 except Exception as exc:
                     self.record(kind, "error", track.artist, track.title, str(exc))
+                    if is_rate_limit(exc):
+                        return True
+        return False
 
     def release(self, release) -> bool:
         browse_id = release.browse_id
@@ -186,15 +195,15 @@ class Sync:
                 self.db.executemany("INSERT OR IGNORE INTO watched VALUES (?, ?)",
                                     [(artist_id, rid) for rid in release_ids])
 
-    def watch(self, request, completed: set[str], backfill: bool) -> bool:
+    def watch(self, request, backfill: bool) -> bool:
         identity = self.catalog.resolve_artist(request)
         if not identity.browse_id or identity.confidence < 0.95:
             self.record("artists", "review", request.query, detail="ambiguous artist")
             return False
         releases = self.catalog.get_releases(identity, complete=True)
-        return self.watch_releases(identity, releases, completed, backfill)
+        return self.watch_releases(identity, releases, backfill)
 
-    def watch_releases(self, identity, releases, completed: set[str], backfill: bool, *,
+    def watch_releases(self, identity, releases, backfill: bool, *,
                        source: str = "artists") -> bool:
         if not releases:
             raise ValueError("Empty artist catalogue")
@@ -209,7 +218,7 @@ class Sync:
             if release.browse_id in seen:
                 continue
             try:
-                if make_job_id(release.artist_name, release.url) in completed or self.release(release):
+                if self.release(release):
                     self.remember(channel, [release.browse_id])
                 else:
                     complete = False
@@ -220,10 +229,10 @@ class Sync:
                 self.record(source, "error", identity.resolved_name, release.title, str(exc))
         return complete
 
-    def artists(self, backfill: bool):
+    def artists(self, backfill: bool, *, poll: bool = True) -> bool:
         path = self.data / "input" / "artists.txt"
         if not path.is_file():
-            return
+            return False
         artists, manual = parse_artists_file(path)
         if manual:
             self.record("artists", "review", detail="Use the original CLI for direct releases")
@@ -231,40 +240,43 @@ class Sync:
         if backfill and not self.plan:
             with self.db:
                 self.db.executemany("INSERT OR IGNORE INTO backfills VALUES (?)", [(key,) for key in requests])
+        if not poll:
+            return False
         pending = {key for (key,) in self.db.execute("SELECT request FROM backfills")}
-        completed = JobState(self.data / "state").completed_job_ids()
         for key, request in requests.items():
             try:
-                done = self.watch(request, completed, backfill or key in pending)
+                done = self.watch(request, backfill or key in pending)
                 if done and key in pending and not self.plan:
                     with self.db:
                         self.db.execute("DELETE FROM backfills WHERE request=?", (key,))
             except Exception as exc:
                 self.record("artists", "error", request.query, detail=str(exc))
                 if is_rate_limit(exc):
-                    break
+                    return True
+        return False
 
     def run(self, user: str, kinds: list[str], backfill: bool, scheduled: bool, *,
             album_artist_batch: int = 0):
         started = utc_now_iso()
-        if kinds:
-            self.playlists(ListenBrainz(user), kinds)
+        rate_limited = bool(kinds) and self.playlists(ListenBrainz(user), kinds)
         try:
             self.notify()
         except Exception as exc:
             self.record("jellyfin", "error", detail=str(exc))
         try:
             last = self.db.execute("SELECT checked FROM polls WHERE source='artists'").fetchone()
-            if not scheduled or not last or datetime.fromtimestamp(last[0]).date() != datetime.now().date():
+            due = not scheduled or not last or datetime.fromtimestamp(last[0]).date() != datetime.now().date()
+            if due and (backfill or not rate_limited):
                 previous_errors = self.errors
-                self.artists(backfill)
-                if not self.plan and self.errors == previous_errors:
+                artist_limit = self.artists(backfill, poll=not rate_limited)
+                rate_limited = rate_limited or artist_limit
+                if not rate_limited and not self.plan and self.errors == previous_errors:
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO polls VALUES ('artists', ?)", (time.time(),))
         except Exception as exc:
             self.record("artists", "error", detail=str(exc))
         album_artist_watch = None
-        if album_artist_batch:
+        if album_artist_batch and not rate_limited:
             try:
                 album_artist_watch = AlbumArtistWatch(self, album_artist_batch).run()
             except Exception as exc:

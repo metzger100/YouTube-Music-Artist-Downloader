@@ -14,7 +14,6 @@ from .errors import is_rate_limit
 from .inputs import parse_artists_file
 from .library import album_name
 from .models import ArtistIdentity, ArtistRequest
-from .planner import JobState
 from .utils import normalize_name
 
 if TYPE_CHECKING:
@@ -99,7 +98,6 @@ class AlbumArtistWatch:
         except Exception as exc:
             # Keep polling the previous list when Jellyfin's catalogue read fails.
             self.sync.record("album-artists", "error", detail=str(exc))
-        completed = JobState(self.sync.data / "state").completed_job_ids()
         queue = self.db.execute("""
             SELECT artist_key, name, albums, channel, resolved_name FROM album_watch
             WHERE active=1 AND due<=? ORDER BY due, artist_key
@@ -111,7 +109,7 @@ class AlbumArtistWatch:
             if checked:
                 time.sleep(1)
             checked += 1
-            if self.poll(key, name, json.loads(albums), channel, resolved_name, completed):
+            if self.poll(key, name, json.loads(albums), channel, resolved_name):
                 break
 
         counts = Counter()
@@ -127,7 +125,7 @@ class AlbumArtistWatch:
         return {"eligible": sum(counts.values()), "checked": checked, "batch_size": self.limit,
                 "unresolved": unresolved, **counts}
 
-    def poll(self, key, name, albums, channel, resolved_name, completed) -> bool:
+    def poll(self, key, name, albums, channel, resolved_name) -> bool:
         catalog = self.sync.catalog
         status, delay, detail = "monitoring", DAY, ""
         rate_limited = False
@@ -139,7 +137,7 @@ class AlbumArtistWatch:
                 raise DiscoveryNoMatchError("No matching release title in the Jellyfin library")
             channel, resolved_name = identity.browse_id, identity.resolved_name
             errors = self.sync.errors
-            self.sync.watch_releases(identity, releases, completed, False, source="album-artists")
+            self.sync.watch_releases(identity, releases, False, source="album-artists")
             if self.sync.errors != errors:
                 status, delay = "retry", 6 * 3600
         except DiscoveryNoMatchError as exc:

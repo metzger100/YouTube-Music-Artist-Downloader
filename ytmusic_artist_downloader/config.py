@@ -60,10 +60,6 @@ class AppConfig:
     def logs_dir(self) -> Path:
         return self.state_dir / "logs"
 
-    @property
-    def download_archive(self) -> Path:
-        return self.state_dir / "downloaded-archive.txt"
-
 
 def build_config(args) -> AppConfig:
     """Translate parsed argparse namespace into an AppConfig.

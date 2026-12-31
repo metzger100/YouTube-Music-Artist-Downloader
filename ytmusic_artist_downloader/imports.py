@@ -12,6 +12,7 @@ from pathlib import Path
 from .config import AppConfig
 from .cookies import build_cookie_provider
 from .downloader import Downloader
+from .errors import RATE_LIMITED, RateLimitError
 from .library import Track, song_name
 from .livealbumtagger import AlbumInfo, LIVE
 from .metadata import RECORDING_ID_TAG, RELEASE_GROUP_ID_TAG
@@ -182,7 +183,10 @@ class Importer:
             workspace = self.storage.prepare_job_workspace(job)
             result = self.downloader.download(job, workspace)
             if not result.success:
-                raise RuntimeError(f"{result.error_category}, see {result.stderr_log}")
+                detail = f"{result.error_category}, see {result.stderr_log}"
+                if result.error_category == RATE_LIMITED:
+                    raise RateLimitError(detail)
+                raise RuntimeError(detail)
             path = workspace / "downloads" / "track.m4a"
             if self.storage.find_partial_files(path.parent) or not path.is_file():
                 raise ValueError("Incomplete download")

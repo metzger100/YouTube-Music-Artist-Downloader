@@ -5,9 +5,11 @@ from unittest.mock import Mock
 import pytest
 
 from ytmusic_artist_downloader import album_watch, sync
-from ytmusic_artist_downloader.discovery import DiscoveryNoMatchError, YTMusicDiscoveryProvider
+from ytmusic_artist_downloader.discovery import DiscoveryError, DiscoveryNoMatchError, YTMusicDiscoveryProvider
+from ytmusic_artist_downloader.errors import RATE_LIMITED
 from ytmusic_artist_downloader.library import Jellyfin, TrackIndex
-from ytmusic_artist_downloader.models import ArtistIdentity, ArtistRequest, Release
+from ytmusic_artist_downloader.livealbumtagger import AlbumInfo
+from ytmusic_artist_downloader.models import ArtistIdentity, ArtistRequest, DownloadResult, Release
 
 
 def release(artist, title, browse_id):
@@ -120,8 +122,10 @@ def test_no_album_evidence_and_rate_limit_keep_queue_resumable(tmp_path, monkeyp
     with sync.locked_state(tmp_path / "state") as db:
         runner = sync.Sync(tmp_path, jellyfin, tmp_path, db, False)
         runner.catalog = Mock()
+        wrapped = DiscoveryError("Incomplete albums")
+        wrapped.__cause__ = RuntimeError("Server returned HTTP 429")
         runner.catalog.resolve_artist.side_effect = [
-            ArtistIdentity("A", "A", "UC1", 1.0), RuntimeError("HTTP 429"), AssertionError("ran past limit"),
+            ArtistIdentity("A", "A", "UC1", 1.0), wrapped, AssertionError("ran past limit"),
         ]
         runner.catalog.get_releases.return_value = [release("A", "Unrelated", "MPRE1")]
         runner.release = Mock()
@@ -132,3 +136,35 @@ def test_no_album_evidence_and_rate_limit_keep_queue_resumable(tmp_path, monkeyp
             ("review",), ("retry",), ("pending",),
         ]
         assert not db.execute("SELECT * FROM watched").fetchall()
+
+
+def test_download_rate_limit_stops_current_artist_and_rest_of_batch(tmp_path, monkeypatch):
+    jellyfin = server({"A": {"known"}, "B": {"other"}})
+    jellyfin.load = Mock()
+    monkeypatch.setattr(album_watch.time, "sleep", Mock())
+    with sync.locked_state(tmp_path / "state") as db:
+        db.execute("INSERT INTO watched VALUES ('UC1', 'MPRE1')")
+        db.commit()
+        runner = sync.Sync(tmp_path, jellyfin, tmp_path, db, False)
+        runner.catalog = Mock()
+        runner.catalog.resolve_artist.return_value = ArtistIdentity("A", "A", "UC1", 1.0)
+        runner.catalog.get_releases.return_value = [
+            release("A", "Known", "MPRE1"), release("A", "New", "MPRE2"), release("A", "Later", "MPRE3"),
+        ]
+        runner.catalog.client.get_album.return_value = {
+            "title": "New", "artists": [{"name": "A"}],
+            "tracks": [{"title": "Example track", "videoId": "abcdefghijk", "artists": [{"name": "A"}]}],
+        }
+        runner.mb.album = Mock(return_value=AlbumInfo("Album"))
+        result = DownloadResult("job", False, 1, tmp_path / "out", tmp_path / "err",
+                                error_category=RATE_LIMITED)
+        runner.importer.downloader.download = Mock(return_value=result)
+
+        assert runner.run("", [], False, False, album_artist_batch=2) == 1
+        runner.catalog.resolve_artist.assert_called_once_with(ArtistRequest("A"), strict=True)
+        runner.catalog.client.get_album.assert_called_once_with("MPRE2")
+        runner.importer.downloader.download.assert_called_once()
+        assert db.execute("SELECT status, channel FROM album_watch ORDER BY artist_key").fetchall() == [
+            ("retry", "UC1"), ("pending", None),
+        ]
+        assert db.execute("SELECT release FROM watched").fetchall() == [("MPRE1",)]

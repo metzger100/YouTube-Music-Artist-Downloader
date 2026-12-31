@@ -142,12 +142,20 @@ before your playlist manager runs. For a single pass, run
 
 For an initial catalogue import, pass `--backfill` to `library plan` and then
 to `library sync` before starting the scheduled worker. The flag applies to
-every new artist in the file.
+every new artist in the file. The worker retries unfinished backfills on later
+runs while their artist entries remain in the file.
 
 The latest run writes `state/sync-report.json`. Back up `input/` and `state/`
 together. The SQLite database `state/sync.sqlite3` holds baselines, imports
 and pending Jellyfin notifications. A lock prevents overlapping syncs.
 Failed imports retain their workspace under `work/sync/`.
+
+`docker compose ps` shows worker health. The first successful pass makes the
+worker healthy. A failed pass or a pass that has not finished within two hours
+of its scheduled start makes the health check fail. Check the worker logs for
+startup errors. When running `library serve` directly, the worker writes its
+health status and last successful pass to `state/sync-health.json` under
+`DATA_ROOT`. Set `SYNC_HEALTH_FILE` to use a different path.
 
 ### Automatic album artist monitoring
 
@@ -249,7 +257,8 @@ ytmad download artists --help
 
 - **Resume** by repeating the command. `state/jobs.json` and
   `state/completed-releases.jsonl` track release completion. The yt-dlp archive
-  tracks individual songs. Check `state/failed-jobs.jsonl` for failures.
+  tracks individual songs. A run with failed jobs exits with code 1. Check
+  `state/failed-jobs.jsonl` for details.
 - **Discovery** uses an input-specific cache. Use `--refresh-discovery` to
   check for new releases. `--fail-fast` stops scheduling jobs after a failure.
 - **Storage** defaults to `music/` with the `merge-safe` conflict policy.

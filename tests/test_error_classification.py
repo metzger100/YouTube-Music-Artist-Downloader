@@ -14,6 +14,10 @@ def test_rate_limited():
     assert classify_error(1, "HTTP Error 429: Too Many Requests") == errors.RATE_LIMITED
 
 
+def test_rate_limit_takes_precedence_over_cookie_advice():
+    assert classify_error(1, "HTTP Error 429: Too Many Requests. Check cookies.") == errors.RATE_LIMITED
+
+
 def test_po_token():
     assert classify_error(1, "po_token is required") == errors.PO_TOKEN_REQUIRED
 

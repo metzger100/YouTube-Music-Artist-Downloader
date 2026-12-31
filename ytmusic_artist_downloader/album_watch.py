@@ -10,6 +10,7 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from .discovery import DiscoveryNoMatchError
+from .errors import is_rate_limit
 from .inputs import parse_artists_file
 from .library import album_name
 from .models import ArtistIdentity, ArtistRequest
@@ -136,14 +137,11 @@ class AlbumArtistWatch:
             releases = catalog.get_releases(identity, complete=True)
             if not channel and not set(albums).intersection(album_name(release.title) for release in releases):
                 raise DiscoveryNoMatchError("No matching release title in the Jellyfin library")
-            errors = self.sync.errors
-            start = len(self.sync.rows)
-            self.sync.watch_releases(identity, releases, completed, False, source="album-artists")
             channel, resolved_name = identity.browse_id, identity.resolved_name
+            errors = self.sync.errors
+            self.sync.watch_releases(identity, releases, completed, False, source="album-artists")
             if self.sync.errors != errors:
                 status, delay = "retry", 6 * 3600
-                rate_limited = any(is_rate_limit(row["detail"]) for row in self.sync.rows[start:]
-                                   if row["status"] == "error")
         except DiscoveryNoMatchError as exc:
             status, delay = "review", 14 * DAY
             detail = str(exc)
@@ -151,7 +149,7 @@ class AlbumArtistWatch:
         except Exception as exc:
             status, delay = "retry", 6 * 3600
             detail = str(exc)
-            rate_limited = is_rate_limit(detail)
+            rate_limited = is_rate_limit(exc)
             self.sync.record("album-artists", "error", name, detail=detail)
         with self.db:
             self.db.execute("""
@@ -159,7 +157,3 @@ class AlbumArtistWatch:
                 WHERE artist_key=?
                 """, (channel, resolved_name, status, detail, time.time() + delay, key))
         return rate_limited
-
-
-def is_rate_limit(message: str) -> bool:
-    return "429" in message or "too many requests" in message.casefold()

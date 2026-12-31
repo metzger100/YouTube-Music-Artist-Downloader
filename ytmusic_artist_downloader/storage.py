@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from threading import Lock
 
 from .errors import StorageError
 from .models import DownloadJob, DownloadResult
@@ -35,6 +36,7 @@ class StorageManager:
         self.work_dir = Path(work_dir)
         self.output_root = Path(output_root)
         self.conflict_policy = conflict_policy
+        self._publish_lock = Lock()
 
     # ── workspace ─────────────────────────────────────────────────────────--
     def prepare_job_workspace(self, job: DownloadJob) -> Path:
@@ -88,11 +90,14 @@ class StorageManager:
 
         # The download template produces <artist>/<album>/... under downloads;
         # move each top-level entry into the final root with conflict handling.
-        for entry in sorted(downloads.iterdir()):
-            dest = self.output_root / entry.name
-            final = self._move_with_policy(entry, dest)
-            if moved_root is None:
-                moved_root = final
+        # A worker must finish choosing and writing destinations before another
+        # worker applies its conflict policy to those same paths.
+        with self._publish_lock:
+            for entry in sorted(downloads.iterdir()):
+                dest = self.output_root / entry.name
+                final = self._move_with_policy(entry, dest)
+                if moved_root is None:
+                    moved_root = final
         return moved_root or self.output_root
 
     def _move_with_policy(self, src: Path, dest: Path) -> Path:

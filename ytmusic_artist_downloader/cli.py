@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Optional
 
@@ -93,7 +93,7 @@ def add_download_options(parser: argparse.ArgumentParser, source: str | None = N
     execution.add_argument("--dry-run", action="store_true",
                            help="Resolve artists and create job plan, but do not download.")
     execution.add_argument("--fail-fast", action="store_true",
-                           help="Stop after first failed job.")
+                           help="Stop scheduling new jobs after the first failed job.")
     execution.add_argument("--verbose", action="store_true", help="Print detailed logs.")
     execution.add_argument("--fix-covers", action="store_true",
                            help="Square embedded covers on newly downloaded tracks.")
@@ -317,17 +317,19 @@ def run_command(args: argparse.Namespace) -> int:
     # --fail-fast failure we can stop submitting the remaining queue. Note this
     # cancels not-yet-started jobs; jobs already running finish naturally (we do
     # not kill live yt-dlp subprocesses).
+    pool_failed = False
     try:
         _run_jobs(config, pending, final_jobs, summary,
                   downloader, storage, metadata, reporter, state)
     except Exception as exc:  # noqa: BLE001 - last-resort guard around the pool
         reporter.log.error("Unexpected error during downloads: %s", exc)
+        pool_failed = True
 
     state.save_jobs([final_jobs[k] for k in sorted(final_jobs)])
     summary.finished_at = utils.utc_now_iso()
     reporter.write_summary(summary)
     reporter.print_final(summary)
-    return 1 if summary.jobs_failed and config.fail_fast else 0
+    return int(pool_failed or summary.jobs_failed > 0)
 
 
 def _run_jobs(
@@ -341,23 +343,30 @@ def _run_jobs(
     reporter: Reporter,
     state: JobState,
 ) -> None:
-    queue = list(pending)
-    idx = 0
+    queue = iter(pending)
     stop = False
     with ThreadPoolExecutor(max_workers=config.download_workers) as pool:
         in_flight = {}
-        # Prime the pool.
-        while idx < len(queue) and len(in_flight) < config.download_workers:
-            j = queue[idx]
-            in_flight[pool.submit(_process_job, j, config, downloader, storage,
-                                  metadata, reporter, state)] = j
-            idx += 1
+        while True:
+            while not stop and len(in_flight) < config.download_workers:
+                job = next(queue, None)
+                if job is None:
+                    break
+                in_flight[pool.submit(_process_job, job, config, downloader, storage,
+                                      metadata, reporter, state)] = job
+            if not in_flight:
+                break
 
-        while in_flight:
-            done_futures = [f for f in as_completed(list(in_flight))]
-            for fut in done_futures:
-                in_flight.pop(fut, None)
-                updated, _failure = fut.result()
+            done_futures, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in done_futures:
+                job = in_flight.pop(future)
+                try:
+                    updated, _failure = future.result()
+                except Exception as exc:
+                    reporter.log.error("Unexpected error for %s: %s", job.release_title, exc)
+                    updated = job.with_status("failed")
+                    reporter.record_failed_job(job, None, errors.UNKNOWN_ERROR)
+                    state.append_event(updated)
                 final_jobs[updated.job_id] = updated
                 if updated.status == "done":
                     summary.jobs_done += 1
@@ -365,17 +374,7 @@ def _run_jobs(
                     summary.jobs_failed += 1
                     if config.fail_fast and not stop:
                         stop = True
-                        reporter.log.warning(
-                            "--fail-fast: not scheduling remaining jobs."
-                        )
-                # Refill unless we've been told to stop scheduling.
-                if not stop and idx < len(queue):
-                    j = queue[idx]
-                    in_flight[pool.submit(_process_job, j, config, downloader,
-                                          storage, metadata, reporter, state)] = j
-                    idx += 1
-            if stop:
-                break
+                        reporter.log.warning("--fail-fast: not scheduling remaining jobs.")
 
 
 if __name__ == "__main__":  # pragma: no cover

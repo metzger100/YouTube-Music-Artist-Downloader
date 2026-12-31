@@ -1,5 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, BrokenBarrierError
+
 import pytest
 
+from ytmusic_artist_downloader import storage
 from ytmusic_artist_downloader.errors import StorageError
 from ytmusic_artist_downloader.models import DownloadJob
 from ytmusic_artist_downloader.storage import StorageManager
@@ -76,6 +81,41 @@ def test_merge_safe_never_overwrites(tmp_path):
     # new file kept under an alternate name
     alt = tmp_path / "music" / "Artist" / "Album" / "01 - Song (1).m4a"
     assert alt.is_file()
+
+
+def test_parallel_merge_safe_preserves_every_track(tmp_path, monkeypatch):
+    sm = StorageManager(tmp_path / "work", tmp_path / "music", "merge-safe")
+    filename = "01 - Song.m4a"
+    album = sm.output_root / "Artist" / "Album"
+    album.mkdir(parents=True)
+    (album / filename).write_bytes(b"original")
+    jobs = [_job(tmp_path, job_id) for job_id in ("first", "second")]
+    for job in jobs:
+        staged = _populate(sm.prepare_job_workspace(job))
+        (staged / filename).write_bytes(job.job_id.encode())
+
+    start = Barrier(2, timeout=5)
+    move_race = Barrier(2, timeout=1)
+    move = storage.shutil.move
+
+    def competing_move(source, destination):
+        if Path(source).suffix == ".m4a":
+            # Without publication locking, both workers can pick the same name.
+            try:
+                move_race.wait()
+            except BrokenBarrierError:
+                pass
+        return move(source, destination)
+
+    def finalize(job):
+        start.wait()
+        return sm.finalize_job(job, result=None)
+
+    monkeypatch.setattr(storage.shutil, "move", competing_move)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(finalize, jobs))
+    assert (album / filename).read_bytes() == b"original"
+    assert sorted(path.read_bytes() for path in album.glob("*.m4a")) == [b"first", b"original", b"second"]
 
 
 def test_skip_existing_keeps_original(tmp_path):

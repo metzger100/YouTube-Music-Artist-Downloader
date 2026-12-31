@@ -19,7 +19,7 @@ SYNC_COMMANDS = {
 
 def add_sync_options(parser: argparse.ArgumentParser, *, can_write: bool = True) -> None:
     parser.add_argument("--backfill", action="store_true",
-                        help="Include the initial catalogue of new artists.")
+                        help="Include the initial catalogue of new artists. Unfinished backfills resume on later runs.")
     if can_write:
         parser.add_argument("--fix-covers", action="store_true",
                             help="Square embedded covers on newly imported tracks.")

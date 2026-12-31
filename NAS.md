@@ -49,6 +49,11 @@ Die Compose-Datei verwendet die Benutzerkennung `1001:100`.
    docker compose logs -f --tail=50
    ```
 
+   `docker compose ps` zeigt den Gesundheitsstatus. Nach dem ersten erfolgreichen
+   Lauf ist der Dienst gesund. Die Prüfung schlägt fehl, wenn ein Lauf fehlschlägt
+   oder zwei Stunden nach seinem geplanten Start noch nicht erfolgreich beendet
+   wurde. Fehler beim Start stehen im Container-Log.
+
    Ein einzelner Importlauf ist mit `docker compose run --rm ytmusic-artist-downloader library sync`
    möglich. Eine Dateisperre schützt vor parallelen Läufen. Das Ergebnis steht in
    `state/sync-report.json`. Ein fehlgeschlagener Einzellauf liefert Exit-Code 1.
@@ -64,6 +69,8 @@ Die Compose-Datei verwendet die Benutzerkennung `1001:100`.
   je Kanal. Danach löst jede neu im Katalog erschienene ID einen Abgleich aus, auch eine
   Wiederveröffentlichung. Für einen gewollten Katalogimport bei erstmaliger Aufnahme
   verwende `library plan --backfill` und anschließend `library sync --backfill` vor dem Dauerbetrieb.
+  Unvollständige Backfills werden bei späteren Läufen fortgesetzt, solange der
+  jeweilige Eintrag in der Künstlerliste steht.
   Die bisherige CLI verarbeitet weiterhin direkte Release-Links.
 - **Metadaten**. ListenBrainz liefert die Suchhinweise. Die Schreibweise von Titel,
   Artist, Albumartist und Album stammt für beide Importwege aus dem YouTube-Music-Album.

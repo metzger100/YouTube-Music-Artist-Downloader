@@ -107,12 +107,12 @@ def classify_error(return_code: int, stderr_text: str) -> str:
     if return_code == 0:
         return ""  # success has no category
 
-    if any(s in text for s in ("sign in", "login required", "cookies", "account",
-                               "this video is private", "members-only")):
-        return errors.COOKIE_EXPIRED
     if any(s in text for s in ("429", "too many requests", "rate limit",
                                "rate-limit")):
         return errors.RATE_LIMITED
+    if any(s in text for s in ("sign in", "login required", "cookies", "account",
+                               "this video is private", "members-only")):
+        return errors.COOKIE_EXPIRED
     if "po_token" in text or "po token" in text or "potoken" in text:
         return errors.PO_TOKEN_REQUIRED
     if any(s in text for s in ("getaddrinfo", "connection reset", "timed out",

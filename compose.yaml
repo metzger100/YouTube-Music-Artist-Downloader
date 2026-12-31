@@ -14,6 +14,12 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs:
       - /tmp:mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-c", "from ytmusic_artist_downloader.sync import healthcheck; raise SystemExit(healthcheck())"]
+      interval: 1m
+      timeout: 5s
+      retries: 2
+      start_period: 2m
     environment:
       TZ: Europe/Berlin
       DATA_ROOT: /data
@@ -25,6 +31,7 @@ services:
       LISTENBRAINZ_USER: "${LISTENBRAINZ_USER:-}"
       PLAYLISTS: ${PLAYLISTS-daily-jams,weekly-exploration,weekly-jams,on-repeat}
       SYNC_TIMES: "${SYNC_TIMES:-06:30,08:30,10:30}"
+      SYNC_HEALTH_FILE: /tmp/ytmad-sync-health.json
       FIX_COVERS: "${FIX_COVERS:-0}"
       WATCH_JELLYFIN_ARTISTS: "${WATCH_JELLYFIN_ARTISTS:-0}"
       JELLYFIN_WATCH_BATCH_SIZE: "${JELLYFIN_WATCH_BATCH_SIZE:-100}"

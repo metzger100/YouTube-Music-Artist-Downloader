@@ -19,12 +19,13 @@ from threading import Event
 from .album_watch import AlbumArtistWatch
 from .config import validate_cover_support
 from .discovery import YTMusicDiscoveryProvider
+from .errors import is_rate_limit
 from .imports import Importer, album_tracks, match_song, resolve_song
 from .inputs import parse_artists_file
 from .library import PLAYLISTS, Jellyfin, ListenBrainz, Track
 from .livealbumtagger import LIVE, MusicBrainz
 from .planner import JobState
-from .utils import make_job_id, utc_now_iso, write_json_atomic
+from .utils import make_job_id, read_json, utc_now_iso, write_json_atomic
 
 log = logging.getLogger("ytmad.sync")
 
@@ -43,6 +44,9 @@ def locked_state(path: Path):
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS watched (
                   artist TEXT, release TEXT, PRIMARY KEY (artist, release)
+                );
+                CREATE TABLE IF NOT EXISTS backfills (
+                  request TEXT PRIMARY KEY NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS imports (
                   path TEXT PRIMARY KEY, track TEXT NOT NULL, notified INTEGER DEFAULT 0
@@ -182,16 +186,16 @@ class Sync:
                 self.db.executemany("INSERT OR IGNORE INTO watched VALUES (?, ?)",
                                     [(artist_id, rid) for rid in release_ids])
 
-    def watch(self, request, completed: set[str], backfill: bool):
+    def watch(self, request, completed: set[str], backfill: bool) -> bool:
         identity = self.catalog.resolve_artist(request)
         if not identity.browse_id or identity.confidence < 0.95:
             self.record("artists", "review", request.query, detail="ambiguous artist")
-            return
+            return False
         releases = self.catalog.get_releases(identity, complete=True)
-        self.watch_releases(identity, releases, completed, backfill)
+        return self.watch_releases(identity, releases, completed, backfill)
 
     def watch_releases(self, identity, releases, completed: set[str], backfill: bool, *,
-                       source: str = "artists"):
+                       source: str = "artists") -> bool:
         if not releases:
             raise ValueError("Empty artist catalogue")
         channel = identity.browse_id
@@ -199,15 +203,22 @@ class Sync:
         if not seen and not backfill:
             self.remember(channel, [r.browse_id for r in releases])
             self.record(source, "baseline", identity.resolved_name, detail=str(len(releases)))
-            return
+            return True
+        complete = True
         for release in releases:
             if release.browse_id in seen:
                 continue
             try:
                 if make_job_id(release.artist_name, release.url) in completed or self.release(release):
                     self.remember(channel, [release.browse_id])
+                else:
+                    complete = False
             except Exception as exc:
+                if is_rate_limit(exc):
+                    raise
+                complete = False
                 self.record(source, "error", identity.resolved_name, release.title, str(exc))
+        return complete
 
     def artists(self, backfill: bool):
         path = self.data / "input" / "artists.txt"
@@ -216,12 +227,22 @@ class Sync:
         artists, manual = parse_artists_file(path)
         if manual:
             self.record("artists", "review", detail="Use the original CLI for direct releases")
+        requests = {json.dumps(request.to_dict(), sort_keys=True): request for request in artists}
+        if backfill and not self.plan:
+            with self.db:
+                self.db.executemany("INSERT OR IGNORE INTO backfills VALUES (?)", [(key,) for key in requests])
+        pending = {key for (key,) in self.db.execute("SELECT request FROM backfills")}
         completed = JobState(self.data / "state").completed_job_ids()
-        for request in artists:
+        for key, request in requests.items():
             try:
-                self.watch(request, completed, backfill)
+                done = self.watch(request, completed, backfill or key in pending)
+                if done and key in pending and not self.plan:
+                    with self.db:
+                        self.db.execute("DELETE FROM backfills WHERE request=?", (key,))
             except Exception as exc:
                 self.record("artists", "error", request.query, detail=str(exc))
+                if is_rate_limit(exc):
+                    break
 
     def run(self, user: str, kinds: list[str], backfill: bool, scheduled: bool, *,
             album_artist_batch: int = 0):
@@ -305,6 +326,22 @@ def next_run(times, now):
                 return candidate
 
 
+def health_file() -> Path:
+    default = Path(os.getenv("DATA_ROOT", "/data")) / "state" / "sync-health.json"
+    return Path(os.getenv("SYNC_HEALTH_FILE") or default)
+
+
+def healthcheck() -> int:
+    try:
+        health = read_json(health_file(), default=None)
+    except (OSError, UnicodeError):
+        return 1
+    if not isinstance(health, dict) or health.get("status") != "ok":
+        return 1
+    deadline = health.get("healthy_until")
+    return int(not (isinstance(deadline, (int, float)) and time.time() < deadline))
+
+
 def main(argv=None):
     from .commands import SYNC_COMMANDS, add_sync_options
 
@@ -314,28 +351,44 @@ def main(argv=None):
     return run_command(parser.parse_args(argv), parser)
 
 
+def run_once(args: argparse.Namespace) -> int:
+    try:
+        return once(args)
+    except Exception as exc:
+        log.error("Sync failed: %s", exc)
+        return 1
+
+
 def run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     os.umask(0o002)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    stop = Event()
-    if args.mode == "serve":
-        signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:
         times = [datetime.strptime(s.strip(), "%H:%M").time()
                  for s in os.getenv("SYNC_TIMES", "06:30,08:30,10:30").split(",")]
     except ValueError:
         parser.error("Use a comma-separated list of HH:MM for SYNC_TIMES")
+    if args.mode != "serve":
+        return run_once(args)
+
+    stop = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    path = health_file()
+    health = {"status": "starting", "last_success": None}
+    write_json_atomic(path, health)
     while not stop.is_set():
-        try:
-            result = once(args)
-        except Exception as exc:
-            log.error("Sync failed: %s", exc)
-            result = 1
-        if args.mode != "serve":
-            return result
+        result = run_once(args)
         wake = next_run(times, datetime.now())
+        health["last_attempt"] = utc_now_iso()
+        health["status"] = "failed" if result else "ok"
+        if not result:
+            health["last_success"] = health["last_attempt"]
+            # A running pass has two hours beyond its scheduled start to finish.
+            health["healthy_until"] = wake.timestamp() + 2 * 3600
+        write_json_atomic(path, health)
         log.info("Next sync at %s", wake)
         stop.wait(max(0, wake.timestamp() - time.time()))
+    health["status"] = "stopped"
+    write_json_atomic(path, health)
     return 0
 
 

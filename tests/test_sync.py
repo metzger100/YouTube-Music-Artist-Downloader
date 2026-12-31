@@ -1,11 +1,14 @@
 """Regression coverage for playlist selection, new-only monitoring and safe publication."""
 
+import json
 import shutil
+import sqlite3
 import subprocess
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 import pytest
 from mutagen.mp4 import MP4
@@ -151,6 +154,52 @@ def test_schedule_skips_elapsed_slots():
     assert sync.next_run(times, datetime(2026, 1, 1, 9)) == datetime(2026, 1, 2, 6, 30)
 
 
+def test_serve_health_tracks_startup_failure_success_and_expiration(tmp_path, monkeypatch):
+    health_path = tmp_path / "health.json"
+    monkeypatch.setenv("SYNC_HEALTH_FILE", str(health_path))
+    monkeypatch.setattr(sync.os, "umask", Mock())
+    monkeypatch.setattr(sync.signal, "signal", Mock())
+    next_slot = datetime(2026, 1, 1, 10)
+    monkeypatch.setattr(sync, "next_run", Mock(return_value=next_slot))
+    clock = Mock(return_value=(next_slot - timedelta(hours=1)).timestamp())
+    monkeypatch.setattr(sync.time, "time", clock)
+    event = Mock()
+    event.is_set.side_effect = [False, False, False, False, True]
+    monkeypatch.setattr(sync, "Event", Mock(return_value=event))
+    seen = []
+
+    def observe_health(_delay):
+        state = json.loads(health_path.read_text())
+        seen.append((state, sync.healthcheck()))
+        if state["status"] == "ok":
+            clock.return_value = (next_slot + timedelta(hours=2)).timestamp()
+            assert sync.healthcheck() == 1
+            clock.return_value = (next_slot - timedelta(hours=1)).timestamp()
+
+    event.wait.side_effect = observe_health
+    results = iter([None, 0, 1, 0])
+    startup_health = []
+
+    def once(_args):
+        result = next(results)
+        if result is None:
+            startup_health.append(sync.healthcheck())
+            raise ValueError("configuration error during startup")
+        return result
+
+    monkeypatch.setattr(sync, "once", once)
+    health_path.write_text(json.dumps({"status": "ok", "healthy_until": next_slot.timestamp()}))
+
+    assert sync.main(["serve"]) == 0
+    assert startup_health == [1]
+    assert [(state["status"], code) for state, code in seen] == [
+        ("failed", 1), ("ok", 0), ("failed", 1), ("ok", 0),
+    ]
+    assert seen[0][0]["last_success"] is None
+    assert seen[2][0]["last_success"] == seen[1][0]["last_success"]
+    assert sync.healthcheck() == 1  # after shutdown
+
+
 def test_no_overwrite_even_on_conflict(tmp_path):
     source, dest = tmp_path / "source", tmp_path / "dest"
     source.write_bytes(b"new")
@@ -229,6 +278,47 @@ def test_plan_baseline_and_new_release_retry(tmp_path):
         assert runner.release.call_count == 2
         assert runner.release.call_args.args[0].release_type == "ep"
         assert db.execute("SELECT count(*) FROM watched").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("failure", ["catalogue", "release"])
+def test_incomplete_backfill_resumes_without_flag_after_restart(tmp_path, failure):
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    (inputs / "artists.txt").write_text("Example Artist\n", encoding="utf-8")
+    state = tmp_path / "state"
+    state.mkdir()
+    with closing(sqlite3.connect(state / "sync.sqlite3")) as db, db:
+        db.execute("CREATE TABLE watched (artist TEXT, release TEXT, PRIMARY KEY (artist, release))")
+        db.execute("INSERT INTO watched VALUES ('existing', 'MPRE_existing')")
+
+    def runner(db, plan=False):
+        service = sync.Sync(tmp_path, fake_server(), tmp_path, db, plan)
+        service.catalog = Mock()
+        service.catalog.resolve_artist.return_value = ArtistIdentity("Example Artist", "Example Artist", "UC1", 1)
+        service.catalog.get_releases.return_value = [
+            SimpleNamespace(artist_name="Example Artist", title="Example Album", browse_id="MPRE1",
+                            url="https://music.youtube.com/browse/MPRE1"),
+        ]
+        service.release = Mock(return_value=True)
+        return service
+
+    with sync.locked_state(state) as db:
+        plan = runner(db, plan=True)
+        assert plan.run("", [], True, False) == 0
+        assert not db.execute("SELECT request FROM backfills").fetchall()
+        service = runner(db)
+        to_fail = service.catalog.get_releases if failure == "catalogue" else service.release
+        to_fail.side_effect = RuntimeError(f"{failure} failed")
+        assert service.run("", [], True, False) == 1
+        assert db.execute("SELECT * FROM watched").fetchall() == [("existing", "MPRE_existing")]
+        assert db.execute("SELECT count(*) FROM backfills").fetchone() == (1,)
+
+    with sync.locked_state(state) as db:
+        service = runner(db)
+        assert service.run("", [], False, True) == 0
+        service.release.assert_called_once_with(service.catalog.get_releases.return_value[0])
+        assert db.execute("SELECT release FROM watched WHERE artist='UC1'").fetchall() == [("MPRE1",)]
+        assert not db.execute("SELECT request FROM backfills").fetchall()
 
 
 def test_sync_plan_only_and_live_decision(tmp_path):

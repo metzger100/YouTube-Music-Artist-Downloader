@@ -109,15 +109,38 @@ LISTENBRAINZ_USER=dein_benutzername
 PLAYLISTS=daily-jams,weekly-exploration,weekly-jams,on-repeat
 SYNC_TIMES=06:30,08:30,10:30
 FIX_COVERS=0
+WATCH_JELLYFIN_ARTISTS=0
+JELLYFIN_WATCH_BATCH_SIZE=100
 ```
 
 Die Werte sind Beispiele. `JELLYFIN_LIBRARY` muss dem Namen der Musikbibliothek entsprechen.
 `JELLYFIN_MUSIC_PATH` ist der Pfad aus Sicht des Jellyfin-Containers. Der lokale
 Zielordner des Dienstes ist `AUDIO_ROOT/Musik`. Beide Pfade müssen dieselben Dateien zeigen.
 
-Für reine Künstlerüberwachung setze `PLAYLISTS=`. Eine leere oder fehlende Künstlerdatei
-aktiviert den reinen Playlistbetrieb. Nach Änderungen an der Compose-Konfiguration den
-Dienst mit `docker compose up -d --no-build --pull never` aktualisieren.
+Für reine Künstlerüberwachung setze `PLAYLISTS=`. Nach Änderungen an der
+Compose-Konfiguration den Dienst mit `docker compose up -d --no-build --pull never`
+aktualisieren.
+
+## Albuminterpreten aus Jellyfin überwachen
+
+Setze `WATCH_JELLYFIN_ARTISTS=1` in der `.env`. Der Dienst liest die
+Albuminterpreten der konfigurierten Musikbibliothek. Er übernimmt einen
+Künstler, sobald Name und mindestens ein Release-Titel zu YouTube Music
+passen. Sammelzuordnungen wie `Various Artists` werden ausgelassen.
+
+`library plan` zeigt die Zahl der Kandidaten und eine Stichprobe im
+Planungsbericht. Beim ersten regulären Abgleich merkt sich der Dienst die
+vorhandenen Releases im YouTube-Music-Katalog. Anschließend prüft er neue
+Veröffentlichungen. Standardmäßig verarbeitet er pro Lauf bis zu 100
+Albuminterpreten. Je größer die Bibliothek, desto länger dauert die erste
+Runde. Den Fortschritt siehst du unter `album_artist_watch` in
+`state/sync-report.json`.
+
+Eine `input/artists.txt` kannst du für gezielte Einträge oder eindeutige
+Kanal-IDs nutzen. Sie hat Vorrang vor der automatischen Zuordnung. Unter
+`album_artist_watch.unresolved` stehen die offenen Zuordnungen. Wenn du
+einzelne Namen aus der Automatik auslassen willst, trage sie zeilenweise in
+`input/ignored-artists.txt` ein.
 
 ## Tags in der bestehenden Bibliothek ergänzen
 

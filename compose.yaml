@@ -26,6 +26,8 @@ services:
       PLAYLISTS: ${PLAYLISTS-daily-jams,weekly-exploration,weekly-jams,on-repeat}
       SYNC_TIMES: "${SYNC_TIMES:-06:30,08:30,10:30}"
       FIX_COVERS: "${FIX_COVERS:-0}"
+      WATCH_JELLYFIN_ARTISTS: "${WATCH_JELLYFIN_ARTISTS:-0}"
+      JELLYFIN_WATCH_BATCH_SIZE: "${JELLYFIN_WATCH_BATCH_SIZE:-100}"
     volumes:
       - type: bind
         source: ${AUDIO_ROOT:-/srv/audio}/YouTube-Music-Artist-Downloader

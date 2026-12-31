@@ -94,7 +94,7 @@ class YTMusicDiscoveryProvider:
         return self._client
 
     # ── resolve_artist ──────────────────────────────────────────────────────
-    def resolve_artist(self, request: ArtistRequest) -> ArtistIdentity:
+    def resolve_artist(self, request: ArtistRequest, *, strict: bool = False) -> ArtistIdentity:
         # Direct browse ID short-circuits search entirely.
         if request.provided_browse_id:
             return ArtistIdentity(
@@ -117,6 +117,13 @@ class YTMusicDiscoveryProvider:
         except Exception as exc:  # noqa: BLE001 - external API surface
             raise DiscoveryError(f"Search failed for {request.query!r}: {exc}") from exc
 
+        if strict:
+            name = utils.normalize_name(request.query)
+            exact = {result["browseId"]: result for result in results or []
+                     if result.get("browseId") and utils.normalize_name(result.get("artist")) == name}
+            if len(exact) > 1:
+                raise DiscoveryNoMatchError("Several YouTube Music artists share this name")
+            results = list(exact.values())
         candidate, confidence = best_match(request.query, results or [])
         if candidate is None:
             raise DiscoveryNoMatchError(f"No artist match for {request.query!r}")

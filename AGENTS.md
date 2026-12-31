@@ -11,6 +11,7 @@ This file is the shared engineering guide for Codex and Claude Code. Keep
   and handlers for the legacy entry points.
 - `ytmusic_artist_downloader/sync.py` coordinates `plan`, `sync` and `serve`,
   the file lock, SQLite state and Jellyfin notifications.
+  `album_watch.py` manages the persisted queue for Jellyfin album artists.
 - `library.py` reads ListenBrainz and Jellyfin and indexes tracks.
   `discovery.py` handles artist and release discovery. Isolate upstream
   parser compatibility fixes in `ytmusicapi_compat.py`.

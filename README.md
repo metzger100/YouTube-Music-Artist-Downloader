@@ -75,6 +75,8 @@ cp .env.example .env
 | `PLAYLISTS` | Comma-separated list of sources. Set `PLAYLISTS=` for artist monitoring alone |
 | `SYNC_TIMES` | Local times in Europe/Berlin, default `06:30,08:30,10:30` |
 | `FIX_COVERS` | Set to `1` to square embedded covers on new Jellyfin imports |
+| `WATCH_JELLYFIN_ARTISTS` | Set to `1` to monitor album artists from the configured Jellyfin library |
+| `JELLYFIN_WATCH_BATCH_SIZE` | Maximum automatic artist checks per sync pass. Default `100` |
 
 The two host directories must already exist and be writable by the worker.
 In this example, replace `/srv/audio` with your configured `AUDIO_ROOT`.
@@ -94,9 +96,10 @@ Enter the key as `JELLYFIN_API_KEY` in the local, Git-ignored `.env`.
 
 ### 2. Choose artists and preview
 
-Add one artist per line to `/data/input/artists.txt` using the host directory
-above. Pin a channel ID to distinguish artists with the same name. An empty
-or absent artist file enables playlist-only operation.
+To watch the library's album artists, set `WATCH_JELLYFIN_ARTISTS=1` in
+`.env`. This works with an empty or absent `input/artists.txt`. Add one
+artist per line to that file for manual entries or to pin a YouTube Music
+channel ID. Manual entries take precedence over automatic matches.
 
 ```text
 # An artist name or a name followed by a YouTube Music channel ID
@@ -112,10 +115,13 @@ docker compose run --rm --pull never ytmusic-artist-downloader library plan
 Inspect `state/sync-plan.json` in the downloader directory. A plan contacts the
 catalogues, reads Jellyfin and initializes local state. It writes the report
 without importing audio, saving an artist baseline or notifying Jellyfin.
+With automatic monitoring enabled, the plan also counts eligible album artists
+and shows up to ten examples. Automatic catalogue matching begins on a real sync.
 
 | Result | Meaning |
 | --- | --- |
 | `baseline` | Number of releases to remember for a newly watched artist |
+| `candidate` | Jellyfin album artist eligible for automatic matching |
 | `present` | Already covered by the library, import history or current plan |
 | `planned` / `imported` | Selected in preview or successfully published |
 | `live` / `review` | Excluded live version or unresolved identification |
@@ -129,8 +135,8 @@ docker compose up -d --no-build --pull never
 docker compose logs -f --tail=50
 ```
 
-The worker runs immediately, then at `SYNC_TIMES`. It checks artists on the
-first successful artist pass each day. Adjust the schedule to allow indexing
+The worker runs immediately, then at `SYNC_TIMES`. It checks the manual artist
+list once per day. Adjust the schedule to allow indexing
 before your playlist manager runs. For a single pass, run
 `docker compose run --rm ytmusic-artist-downloader library sync`.
 
@@ -142,6 +148,23 @@ The latest run writes `state/sync-report.json`. Back up `input/` and `state/`
 together. The SQLite database `state/sync.sqlite3` holds baselines, imports
 and pending Jellyfin notifications. A lock prevents overlapping syncs.
 Failed imports retain their workspace under `work/sync/`.
+
+### Automatic album artist monitoring
+
+The worker refreshes album credits from the configured Jellyfin music library
+once per day. For a new artist it requires an exact normalized artist name
+and a release title shared by Jellyfin and YouTube Music. Compilation credits
+such as Various Artists are skipped. To exclude other names from the automatic
+list, add one per line to `input/ignored-artists.txt`.
+
+The first successful match establishes the starting catalogue. Automatic
+monitoring imports releases discovered after that baseline. `--backfill`
+applies to manually listed artists. The SQLite queue retains matched channel
+IDs and checks at most `JELLYFIN_WATCH_BATCH_SIZE` artists per sync pass.
+Coverage and polling frequency depend on library size and schedule. Artists
+with missing or ambiguous matches appear under
+`album_artist_watch.unresolved` in `state/sync-report.json`. They are retried
+after 14 days or when Jellyfin provides different release titles.
 
 ## Enrich tags on existing albums
 

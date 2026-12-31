@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
 
+from .album_watch import AlbumArtistWatch
 from .config import validate_cover_support
 from .discovery import YTMusicDiscoveryProvider
 from .imports import Importer, album_tracks, match_song, resolve_song
@@ -187,13 +188,17 @@ class Sync:
             self.record("artists", "review", request.query, detail="ambiguous artist")
             return
         releases = self.catalog.get_releases(identity, complete=True)
+        self.watch_releases(identity, releases, completed, backfill)
+
+    def watch_releases(self, identity, releases, completed: set[str], backfill: bool, *,
+                       source: str = "artists"):
         if not releases:
             raise ValueError("Empty artist catalogue")
         channel = identity.browse_id
         seen = {r[0] for r in self.db.execute("SELECT release FROM watched WHERE artist=?", (channel,))}
         if not seen and not backfill:
             self.remember(channel, [r.browse_id for r in releases])
-            self.record("artists", "baseline", identity.resolved_name, detail=str(len(releases)))
+            self.record(source, "baseline", identity.resolved_name, detail=str(len(releases)))
             return
         for release in releases:
             if release.browse_id in seen:
@@ -202,7 +207,7 @@ class Sync:
                 if make_job_id(release.artist_name, release.url) in completed or self.release(release):
                     self.remember(channel, [release.browse_id])
             except Exception as exc:
-                self.record("artists", "error", identity.resolved_name, release.title, str(exc))
+                self.record(source, "error", identity.resolved_name, release.title, str(exc))
 
     def artists(self, backfill: bool):
         path = self.data / "input" / "artists.txt"
@@ -218,7 +223,8 @@ class Sync:
             except Exception as exc:
                 self.record("artists", "error", request.query, detail=str(exc))
 
-    def run(self, user: str, kinds: list[str], backfill: bool, scheduled: bool):
+    def run(self, user: str, kinds: list[str], backfill: bool, scheduled: bool, *,
+            album_artist_batch: int = 0):
         started = utc_now_iso()
         if kinds:
             self.playlists(ListenBrainz(user), kinds)
@@ -236,6 +242,12 @@ class Sync:
                         self.db.execute("INSERT OR REPLACE INTO polls VALUES ('artists', ?)", (time.time(),))
         except Exception as exc:
             self.record("artists", "error", detail=str(exc))
+        album_artist_watch = None
+        if album_artist_batch:
+            try:
+                album_artist_watch = AlbumArtistWatch(self, album_artist_batch).run()
+            except Exception as exc:
+                self.record("album-artists", "error", detail=str(exc))
         try:
             self.notify()
         except Exception as exc:
@@ -243,6 +255,8 @@ class Sync:
         counts = Counter(row["status"] for row in self.rows)
         summary = dict(started=started, finished=utc_now_iso(), plan=self.plan,
                        counts=dict(counts), results=self.rows)
+        if album_artist_watch is not None:
+            summary["album_artist_watch"] = album_artist_watch
         filename = "sync-plan.json" if self.plan else "sync-report.json"
         write_json_atomic(self.data / "state" / filename, summary)
         log.info("%s: %s", filename, dict(counts))
@@ -269,11 +283,17 @@ def once(args):
     )
     if fix_covers:
         validate_cover_support()
+    album_artist_batch = 0
+    if os.getenv("WATCH_JELLYFIN_ARTISTS", "").strip().lower() in {"1", "true"}:
+        album_artist_batch = int(os.getenv("JELLYFIN_WATCH_BATCH_SIZE", "100"))
+        if album_artist_batch < 1:
+            raise ValueError("JELLYFIN_WATCH_BATCH_SIZE must be a positive integer")
     with locked_state(data / "state") as db:
         jellyfin = Jellyfin(os.environ["JELLYFIN_URL"], token, os.getenv("JELLYFIN_LIBRARY", "Musik"),
                             os.getenv("JELLYFIN_MUSIC_PATH", "/data/audio/Musik"))
         service = Sync(data, jellyfin, library, db, args.mode == "plan", fix_covers=fix_covers)
-        return service.run(user, kinds, args.backfill, args.mode == "serve")
+        return service.run(user, kinds, args.backfill, args.mode == "serve",
+                           album_artist_batch=album_artist_batch)
 
 
 def next_run(times, now):

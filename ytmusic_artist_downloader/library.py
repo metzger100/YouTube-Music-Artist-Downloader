@@ -177,6 +177,35 @@ class Jellyfin:
         response.raise_for_status()
         return response
 
+    def items(self, item_type, **filters):
+        offset = 0
+        while True:
+            page = self._request("GET", "Items", params={
+                "ParentId": self.folder, "Recursive": True, "IncludeItemTypes": item_type,
+                "EnableImages": False, "EnableUserData": False, "Limit": 1000,
+                "StartIndex": offset, "SortBy": "SortName", "SortOrder": "Ascending",
+                **filters,
+            }).json()
+            yield from page["Items"]
+            offset += len(page["Items"])
+            if offset >= page["TotalRecordCount"]:
+                return
+            if not page["Items"]:
+                raise ValueError(f"Incomplete Jellyfin result for {item_type}")
+
+    def album_artists(self) -> dict[str, set[str]]:
+        """Return album credits and the titles used to verify catalogue matches."""
+        albums = defaultdict(set)
+        for item in self.items("MusicAlbum"):
+            title = album_name(item.get("Name") or "")
+            if not title:
+                continue
+            credits = [artist["Name"] for artist in item.get("AlbumArtists") or [] if artist.get("Name")]
+            for name in credits or [item.get("AlbumArtist")]:
+                if name and normalize_name(name):
+                    albums[name.strip()].add(title)
+        return dict(albums)
+
     def load(self, artists):
         # One filtered, paged query per batch instead of a full library scan.
         names = sorted(set(artists) - self.loaded)
@@ -184,26 +213,13 @@ class Jellyfin:
             batch = names[start:start + 12]
             if any(not name.strip() or "|" in name for name in batch):
                 raise ValueError("Invalid Jellyfin artist filter")
-            offset = 0
-            while True:
-                page = self._request("GET", "Items", params={
-                    "ParentId": self.folder, "Recursive": True, "IncludeItemTypes": "Audio",
-                    "Artists": "|".join(batch), "Fields": "ProviderIds", "EnableImages": False,
-                    "EnableUserData": False, "Limit": 1000, "StartIndex": offset,
-                    "SortBy": "SortName", "SortOrder": "Ascending",
-                }).json()
-                for item in page["Items"]:
-                    providers = item.get("ProviderIds") or {}
-                    seconds = (item.get("RunTimeTicks") or 0) / 10_000_000
-                    for name in item.get("Artists") or [item.get("AlbumArtist")]:
-                        if name:
-                            self.index.add(Track(name, item["Name"], item.get("Album") or "",
-                                                 seconds, providers.get("MusicBrainzRecording") or ""))
-                offset += len(page["Items"])
-                if offset >= page["TotalRecordCount"]:
-                    break
-                if not page["Items"]:
-                    raise ValueError("Incomplete Jellyfin result")
+            for item in self.items("Audio", Artists="|".join(batch), Fields="ProviderIds"):
+                providers = item.get("ProviderIds") or {}
+                seconds = (item.get("RunTimeTicks") or 0) / 10_000_000
+                for name in item.get("Artists") or [item.get("AlbumArtist")]:
+                    if name:
+                        self.index.add(Track(name, item["Name"], item.get("Album") or "",
+                                             seconds, providers.get("MusicBrainzRecording") or ""))
             self.loaded.update(batch)
 
     def notify(self, paths: list[str]):

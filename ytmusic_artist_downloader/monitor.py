@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta
 
 from .errors import is_rate_limit
 from .inputs import parse_artists_file
 from .utils import utc_now_iso
 
 
-def check_albums(catalog, db, input_file, batch_size, record):
+def check_albums(catalog, db, input_file, batch_size, record, *, daily=False):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS monitor_polls (
             artist_key TEXT PRIMARY KEY, channel TEXT, next_due REAL NOT NULL
@@ -26,6 +27,8 @@ def check_albums(catalog, db, input_file, batch_size, record):
     previous = {key: (channel, due) for key, channel, due in db.execute(
         "SELECT artist_key, channel, next_due FROM monitor_polls")}
     now = time.time()
+    tomorrow = datetime.fromtimestamp(now).date() + timedelta(days=1)
+    next_local_day = datetime.combine(tomorrow, datetime.min.time()).timestamp()
     due = sorted((key for key in selected if previous.get(key, (None, 0))[1] <= now),
                  key=lambda key: previous.get(key, (None, 0))[1])
     checked = 0
@@ -57,7 +60,7 @@ def check_albums(catalog, db, input_file, batch_size, record):
                 db.executemany("INSERT OR IGNORE INTO watched VALUES (?, ?)",
                                [(channel, r.browse_id) for r in additions])
                 db.execute("INSERT OR REPLACE INTO monitor_polls VALUES (?, ?, ?)",
-                           (key, channel, time.time() + 86400))
+                           (key, channel, next_local_day if daily else time.time() + 86400))
             if not prior:
                 record("album-watch", "baseline", identity.resolved_name, detail=str(len(albums)))
             else:

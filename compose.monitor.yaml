@@ -26,6 +26,7 @@ services:
       LISTENBRAINZ_USER: "${LISTENBRAINZ_USER:-}"
       PLAYLISTS: "${PLAYLISTS-daily-jams,weekly-exploration,weekly-jams,on-repeat}"
       MONITOR_ARTIST_BATCH_SIZE: "${MONITOR_ARTIST_BATCH_SIZE:-50}"
+      MONITOR_ARTIST_DAILY: "${MONITOR_ARTIST_DAILY:-false}"
       SYNC_TIMES: "${SYNC_TIMES:-12:30,17:30,22:30}"
       SYNC_HEALTH_FILE: /tmp/ytmad-monitor-health.json
     healthcheck:

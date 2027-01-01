@@ -27,6 +27,9 @@ For read-only monitoring, use `library sync --report-only` for a single pass or
 checked per pass, and `JELLYFIN_USERNAME` selects whose Explo playlists to
 inspect. The first successful catalogue check establishes a baseline for each
 artist. The report and SQLite state are stored under `state/monitor/`.
+To check the whole list once a day, set `MONITOR_ARTIST_BATCH_SIZE` to at least
+the size of the list, `MONITOR_ARTIST_DAILY=true`, and one `SYNC_TIMES` value.
+Successful checks become due again on the next local calendar day.
 For Docker Compose, `compose.monitor.yaml` mounts the music library read-only
 and expects `YTMAD_MONITOR_DATA`, `YTMAD_MONITOR_MUSIC`, and
 `YTMAD_MONITOR_KEY_FILE` to point to host paths. Set `JELLYFIN_URL` and, when

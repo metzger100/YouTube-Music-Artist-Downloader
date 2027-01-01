@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -30,6 +31,40 @@ def test_monitor_distinguishes_baseline_from_new_albums(tmp_path, monkeypatch):
         clock.return_value += 86400
         assert len(monitor.check_albums(catalog, db, input_file, 1, messages)["recent_new_albums"]) == 2
         assert all(c.kwargs == {"complete": True, "albums_only": True} for c in catalog.get_releases.call_args_list)
+
+
+def test_daily_monitor_rechecks_at_same_local_time_and_retries_errors(tmp_path, monkeypatch):
+    input_file = tmp_path / "artists.txt"
+    input_file.write_text("One, UC0000000000000000000001\nTwo, UC0000000000000000000002\n")
+    start = datetime(2026, 12, 14, 14, 30)
+    clock = Mock(return_value=(start - timedelta(days=1, hours=1)).timestamp())
+    monkeypatch.setattr(monitor.time, "time", clock)
+    monkeypatch.setattr(monitor.time, "sleep", Mock())
+    catalog = Mock()
+    catalog.resolve_artist.side_effect = lambda r, **_: ArtistIdentity(r.query, r.query, r.provided_browse_id, 1)
+    album = Release("One", "Existing", "album", "MPRE-old", "https://example.invalid/old", "ytmusicapi")
+    catalog.get_releases.return_value = [album]
+    state = tmp_path / "state"
+    messages = Mock()
+
+    with sync.locked_state(state) as db:
+        assert monitor.check_albums(catalog, db, input_file, 2, messages)["with_baseline"] == 2
+
+    def releases(identity, **kwargs):
+        clock.return_value += 15 * 60
+        return [] if identity.resolved_name == "Two" else [album]
+
+    with sync.locked_state(state) as db:
+        clock.return_value = start.timestamp()
+        catalog.get_releases.side_effect = releases
+        assert monitor.check_albums(catalog, db, input_file, 2, messages, daily=True)["checked"] == 2
+        assert messages.call_args.args[1:3] == ("error", "Two")
+        assert monitor.check_albums(catalog, db, input_file, 2, messages, daily=True)["checked"] == 0
+        catalog.get_releases.side_effect = None
+        clock.return_value = (start + timedelta(hours=7)).timestamp()
+        assert monitor.check_albums(catalog, db, input_file, 2, messages, daily=True)["checked"] == 1
+        clock.return_value = (start + timedelta(days=1)).timestamp()
+        assert monitor.check_albums(catalog, db, input_file, 2, messages, daily=True)["checked"] == 2
 
 
 def test_report_only_checks_sources_without_importing_or_notifying(tmp_path, monkeypatch):

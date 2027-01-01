@@ -306,7 +306,7 @@ class Sync:
         log.info("%s: %s", filename, dict(counts))
         return int(bool(self.errors))
 
-    def monitor(self, user: str, kinds: list[str], jellyfin_user: str, batch_size: int) -> int:
+    def monitor(self, user: str, kinds: list[str], jellyfin_user: str, batch_size: int, *, daily=False) -> int:
         if not self.plan:
             raise ValueError("Monitoring requires a read-only sync")
         started = utc_now_iso()
@@ -319,13 +319,14 @@ class Sync:
                 except Exception as exc:
                     self.record("explo", "error", detail=str(exc))
         artists = check_albums(self.catalog, self.db, self.data / "input" / "artists.txt",
-                               batch_size, self.record)
+                               batch_size, self.record, daily=daily)
         counts = dict(Counter(row["status"] for row in self.rows))
         write_json_atomic(self.data / "state" / "monitor" / "monitor-report.json", {
             "started": started, "finished": utc_now_iso(), "report_only": True,
             "counts": counts, "artists": artists, "explo_playlists": playlists, "results": self.rows,
         })
-        log.info("Monitor: %s; album baselines %d/%d", counts, artists["with_baseline"], artists["selected"])
+        log.info("Monitor: %s; checked %d/%d artists; album baselines %d/%d", counts,
+                 artists["checked"], artists["selected"], artists["with_baseline"], artists["selected"])
         return int(bool(self.errors))
 
 
@@ -367,7 +368,8 @@ def once(args):
             batch_size = int(os.getenv("MONITOR_ARTIST_BATCH_SIZE", "50"))
             if batch_size < 1:
                 raise ValueError("MONITOR_ARTIST_BATCH_SIZE must be a positive integer")
-            return service.monitor(user, kinds, os.getenv("JELLYFIN_USERNAME", ""), batch_size)
+            daily = os.getenv("MONITOR_ARTIST_DAILY", "").strip().lower() in {"1", "true"}
+            return service.monitor(user, kinds, os.getenv("JELLYFIN_USERNAME", ""), batch_size, daily=daily)
         return service.run(user, kinds, args.backfill, args.mode == "serve",
                            album_artist_batch=album_artist_batch)
 

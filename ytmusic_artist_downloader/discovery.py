@@ -136,7 +136,8 @@ class YTMusicDiscoveryProvider:
         )
 
     # ── get_releases ──────────────────────────────────────────────────────--
-    def get_releases(self, artist: ArtistIdentity, *, complete: bool = False) -> list[Release]:
+    def get_releases(self, artist: ArtistIdentity, *, complete: bool = False,
+                     albums_only: bool = False) -> list[Release]:
         try:
             details = self.client.get_artist(artist.browse_id)
         except Exception as exc:  # noqa: BLE001
@@ -146,7 +147,8 @@ class YTMusicDiscoveryProvider:
 
         releases: list[Release] = []
         releases.extend(self._extract_section(artist, details, "albums", "album", complete))
-        releases.extend(self._extract_section(artist, details, "singles", "single", complete))
+        if not albums_only:
+            releases.extend(self._extract_section(artist, details, "singles", "single", complete))
         return _dedupe_releases(releases)
 
     def _extract_section(

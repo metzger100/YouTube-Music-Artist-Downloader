@@ -9,6 +9,7 @@ downloader for individual releases or whole discographies.
 | Preview missing songs and new releases | `ytmad library plan` |
 | Run one Jellyfin import | `ytmad library sync` |
 | Run Jellyfin imports on a schedule | `ytmad library serve` |
+| Monitor recommendations and artist albums without importing audio | `ytmad library serve --report-only` |
 | Preview additions to existing M4A tags | `ytmad albums scan DIRECTORY` |
 | Add selected fields to existing M4A tags | `ytmad albums tag DIRECTORY` |
 | Square embedded album covers | `ytmad albums fix-covers DIRECTORY` |
@@ -19,6 +20,18 @@ Commands follow `ytmad AREA ACTION [PATH]`. Use `ytmad --help` for areas,
 `ytmad AREA --help` for actions and `ytmad AREA ACTION --help` for options.
 Existing scripts can still use `ytmad-sync`, `livealbumtagger` and
 `ytmusic-artist-downloader`.
+
+For read-only monitoring, use `library sync --report-only` for a single pass or
+`library serve --report-only` for scheduled passes. The watch list is
+`input/artists.txt`, `MONITOR_ARTIST_BATCH_SIZE` controls how many artists are
+checked per pass, and `JELLYFIN_USERNAME` selects whose Explo playlists to
+inspect. The first successful catalogue check establishes a baseline for each
+artist. The report and SQLite state are stored under `state/monitor/`.
+For Docker Compose, `compose.monitor.yaml` mounts the music library read-only
+and expects `YTMAD_MONITOR_DATA`, `YTMAD_MONITOR_MUSIC`, and
+`YTMAD_MONITOR_KEY_FILE` to point to host paths. Set `JELLYFIN_URL` and, when
+recommendations are enabled, `LISTENBRAINZ_USER`. For artist-only monitoring,
+set `PLAYLISTS=`.
 
 For a German installation guide, see [Musik für Jellyfin automatisch ergänzen](NAS.md).
 Use the downloader for music you have permission to download.

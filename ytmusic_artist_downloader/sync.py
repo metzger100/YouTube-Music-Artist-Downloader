@@ -24,6 +24,7 @@ from .imports import Importer, album_tracks, match_song, resolve_song
 from .inputs import parse_artists_file
 from .library import PLAYLISTS, Jellyfin, ListenBrainz, Track
 from .livealbumtagger import LIVE, MusicBrainz
+from .monitor import check_albums
 from .utils import read_json, utc_now_iso, write_json_atomic
 
 log = logging.getLogger("ytmad.sync")
@@ -138,20 +139,26 @@ class Sync:
                 status = "live" if info.kind == "Live" else "review"
                 self.record(source, status, song.artist, song.title, f"MusicBrainz: {info.kind}")
 
-    def playlists(self, client: ListenBrainz, kinds: list[str]) -> bool:
+    def playlists(self, client: ListenBrainz, kinds: list[str], *, audit_only: bool = False) -> bool:
+        lookup_failed = False
         try:
-            latest = client.latest(set(kinds) - {"on-repeat"})
+            sources = set(kinds) - {"on-repeat"}
+            latest = client.latest(sources, page_size=25) if audit_only else client.latest(sources)
         except Exception as exc:
             self.record("listenbrainz", "error", detail=str(exc))
             if is_rate_limit(exc):
                 return True
+            lookup_failed = True
             latest = {}
         for kind in kinds:
             if kind != "on-repeat" and kind not in latest:
-                self.record(kind, "unavailable")
+                self.record(kind, "source_error" if audit_only and lookup_failed else "unavailable")
                 continue
             try:
                 tracks = client.tracks(kind, latest.get(kind, ""))
+                if audit_only and not tracks:
+                    self.record(kind, "unavailable", detail="No source recordings")
+                    continue
                 self.jellyfin.load(t.artist for t in tracks if t.artist)
             except Exception as exc:
                 self.record(kind, "error", detail=str(exc))
@@ -160,7 +167,11 @@ class Sync:
                 continue
             for track in tracks:
                 try:
-                    self.recommendation(kind, track)
+                    if audit_only:
+                        status = "review" if not all(track.key) else ("present" if track in self.index else "not_found")
+                        self.record(kind, status, track.artist, track.title, track.album)
+                    else:
+                        self.recommendation(kind, track)
                 except Exception as exc:
                     self.record(kind, "error", track.artist, track.title, str(exc))
                     if is_rate_limit(exc):
@@ -295,6 +306,28 @@ class Sync:
         log.info("%s: %s", filename, dict(counts))
         return int(bool(self.errors))
 
+    def monitor(self, user: str, kinds: list[str], jellyfin_user: str, batch_size: int) -> int:
+        if not self.plan:
+            raise ValueError("Monitoring requires a read-only sync")
+        started = utc_now_iso()
+        playlists = {}
+        if kinds:
+            self.playlists(ListenBrainz(user), kinds, audit_only=True)
+            if jellyfin_user:
+                try:
+                    playlists = self.jellyfin.explo_playlists(jellyfin_user, kinds)
+                except Exception as exc:
+                    self.record("explo", "error", detail=str(exc))
+        artists = check_albums(self.catalog, self.db, self.data / "input" / "artists.txt",
+                               batch_size, self.record)
+        counts = dict(Counter(row["status"] for row in self.rows))
+        write_json_atomic(self.data / "state" / "monitor" / "monitor-report.json", {
+            "started": started, "finished": utc_now_iso(), "report_only": True,
+            "counts": counts, "artists": artists, "explo_playlists": playlists, "results": self.rows,
+        })
+        log.info("Monitor: %s; album baselines %d/%d", counts, artists["with_baseline"], artists["selected"])
+        return int(bool(self.errors))
+
 
 def once(args):
     data = Path(os.getenv("DATA_ROOT", "/data"))
@@ -309,22 +342,32 @@ def once(args):
         raise ValueError("Missing Jellyfin API key")
     if "\n" in token or "\r" in token or '"' in token:
         raise ValueError("Invalid Jellyfin API key format")
-    if args.mode != "plan" and (not library.is_dir() or not os.access(library, os.W_OK)):
+    report_only = getattr(args, "report_only", False)
+    if report_only and (args.backfill or getattr(args, "fix_covers", False)):
+        raise ValueError("Report-only cannot be combined with backfill or cover updates")
+    read_only = args.mode == "plan" or report_only
+    if not read_only and (not library.is_dir() or not os.access(library, os.W_OK)):
         raise ValueError(f"Check write access to {library}")
-    fix_covers = args.mode != "plan" and (
+    fix_covers = not read_only and (
         getattr(args, "fix_covers", False) or os.getenv("FIX_COVERS", "").strip().lower() in {"1", "true"}
     )
     if fix_covers:
         validate_cover_support()
     album_artist_batch = 0
-    if os.getenv("WATCH_JELLYFIN_ARTISTS", "").strip().lower() in {"1", "true"}:
+    if not report_only and os.getenv("WATCH_JELLYFIN_ARTISTS", "").strip().lower() in {"1", "true"}:
         album_artist_batch = int(os.getenv("JELLYFIN_WATCH_BATCH_SIZE", "100"))
         if album_artist_batch < 1:
             raise ValueError("JELLYFIN_WATCH_BATCH_SIZE must be a positive integer")
-    with locked_state(data / "state") as db:
+    state = data / "state" / "monitor" if report_only else data / "state"
+    with locked_state(state) as db:
         jellyfin = Jellyfin(os.environ["JELLYFIN_URL"], token, os.getenv("JELLYFIN_LIBRARY", "Musik"),
                             os.getenv("JELLYFIN_MUSIC_PATH", "/data/audio/Musik"))
-        service = Sync(data, jellyfin, library, db, args.mode == "plan", fix_covers=fix_covers)
+        service = Sync(data, jellyfin, library, db, read_only, fix_covers=fix_covers)
+        if report_only:
+            batch_size = int(os.getenv("MONITOR_ARTIST_BATCH_SIZE", "50"))
+            if batch_size < 1:
+                raise ValueError("MONITOR_ARTIST_BATCH_SIZE must be a positive integer")
+            return service.monitor(user, kinds, os.getenv("JELLYFIN_USERNAME", ""), batch_size)
         return service.run(user, kinds, args.backfill, args.mode == "serve",
                            album_artist_batch=album_artist_batch)
 

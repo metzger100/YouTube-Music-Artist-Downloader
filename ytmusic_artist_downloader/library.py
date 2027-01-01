@@ -91,6 +91,8 @@ def request_json(url, **params):
         response = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=(10, 60))
         if not delay or response.status_code not in (429, 502, 503, 504):
             response.raise_for_status()
+            if response.status_code == 204:
+                return {}
             return response.json()
         retry_after = response.headers.get("Retry-After", "")
         if retry_after.isdigit():
@@ -116,13 +118,13 @@ class ListenBrainz:
     def __init__(self, user: str):
         self.user = quote(user, safe="")
 
-    def latest(self, kinds: set[str]) -> dict[str, str]:
+    def latest(self, kinds: set[str], *, page_size: int = 100) -> dict[str, str]:
         """Explo chooses the newest source_patch, independent of display language."""
         latest = {}
         offset = 0
         while kinds:
             page = request_json(f"{self.api}/user/{self.user}/playlists/createdfor",
-                                count=100, offset=offset)
+                                count=page_size, offset=offset)
             for entry in page["playlists"]:
                 playlist = entry["playlist"]
                 ext = playlist.get("extension", {}).get("https://musicbrainz.org/doc/jspf#playlist", {})
@@ -143,7 +145,7 @@ class ListenBrainz:
             return [
                 Track(row["artist_name"], row["track_name"], row.get("release_name") or "",
                       recording=row.get("recording_mbid") or "")
-                for row in page["payload"]["recordings"]
+                for row in (page.get("payload") or {}).get("recordings", [])
             ]
         playlist = request_json(f"{self.api}/playlist/{playlist_id}")["playlist"]
         return [_jspf_track(row) for row in playlist["track"]]
@@ -226,3 +228,16 @@ class Jellyfin:
         self._request("POST", "Library/Media/Updated", json={
             "Updates": [{"Path": str(self.music_path / path), "UpdateType": "Created"} for path in paths]
         })
+
+    def explo_playlists(self, username: str, kinds: list[str]) -> dict:
+        user = next((u for u in self._request("GET", "Users").json()
+                     if u["Name"].casefold() == username.casefold()), None)
+        if user is None:
+            raise ValueError(f"Jellyfin user not found: {username}")
+        rows = self._request("GET", "Items", params={
+            "UserId": user["Id"], "Recursive": True, "IncludeItemTypes": "Playlist",
+            "Fields": "ChildCount", "EnableImages": False, "EnableUserData": False,
+        }).json()["Items"]
+        return {kind: [{"id": row["Id"], "name": row["Name"], "tracks": row.get("ChildCount")}
+                       for row in rows if row["Name"].casefold() == kind]
+                for kind in kinds}

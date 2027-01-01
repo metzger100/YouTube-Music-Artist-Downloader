@@ -1,0 +1,55 @@
+services:
+  ytmad-monitor:
+    image: ${YTMAD_MONITOR_IMAGE:-ytmad:monitor}
+    build:
+      context: .
+      target: runtime
+    command: ["library", "serve", "--report-only"]
+    user: "${YTMAD_UID:-1001}:${YTMAD_GID:-100}"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 2m
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    environment:
+      TZ: "${TZ:-Europe/Berlin}"
+      DATA_ROOT: /data
+      MUSIC_DIR: /music
+      JELLYFIN_URL: "${JELLYFIN_URL:?Set the Jellyfin server URL}"
+      JELLYFIN_LIBRARY: "${JELLYFIN_LIBRARY:-Musik}"
+      JELLYFIN_MUSIC_PATH: "${JELLYFIN_MUSIC_PATH:-/data/audio/Musik}"
+      JELLYFIN_USERNAME: "${JELLYFIN_USERNAME:-}"
+      JELLYFIN_API_KEY_FILE: /run/secrets/jellyfin_key
+      LISTENBRAINZ_USER: "${LISTENBRAINZ_USER:-}"
+      PLAYLISTS: "${PLAYLISTS-daily-jams,weekly-exploration,weekly-jams,on-repeat}"
+      MONITOR_ARTIST_BATCH_SIZE: "${MONITOR_ARTIST_BATCH_SIZE:-50}"
+      SYNC_TIMES: "${SYNC_TIMES:-12:30,17:30,22:30}"
+      SYNC_HEALTH_FILE: /tmp/ytmad-monitor-health.json
+    healthcheck:
+      test: ["CMD", "python", "-c", "from ytmusic_artist_downloader.sync import healthcheck; raise SystemExit(healthcheck())"]
+      interval: 2m
+      timeout: 5s
+      start_period: 5m
+      retries: 3
+    secrets: [jellyfin_key]
+    volumes:
+      - type: bind
+        source: ${YTMAD_MONITOR_DATA:?Set the absolute monitor data path}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YTMAD_MONITOR_MUSIC:?Set the absolute music library path}
+        target: /music
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+
+secrets:
+  jellyfin_key:
+    file: ${YTMAD_MONITOR_KEY_FILE:?Set the path to the Jellyfin key file}

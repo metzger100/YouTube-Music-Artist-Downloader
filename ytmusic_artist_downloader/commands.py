@@ -23,6 +23,8 @@ def add_sync_options(parser: argparse.ArgumentParser, *, can_write: bool = True)
     if can_write:
         parser.add_argument("--fix-covers", action="store_true",
                             help="Square embedded covers on newly imported tracks.")
+        parser.add_argument("--report-only", action="store_true",
+                            help="Report recommendation gaps and new albums without importing audio.")
 
 
 def add_live_album_options(parser: argparse.ArgumentParser) -> None:
